@@ -10,6 +10,7 @@ from app.embeddings.embedding_service import EmbeddingService
 from app.llm.jd_extractor import JDExtractor
 from app.parsers.text_cleaner import clean_text
 from app.utils.hashing import hash_text
+from app.services.job_eligibility import is_job_posted
 
 MIN_JD_LENGTH_FOR_SKILLS_CHECK = 150  # chars — below this, a JD is genuinely too short to expect skills
 
@@ -25,6 +26,10 @@ class JobProcessingService:
         if job is None:
             return {"job_id": job_id, "status": "not_found"}
 
+        if not await is_job_posted(self.db, job_id):
+            logger.info(f"[job] skipping processing for job={job_id}, status is not POSTED")
+            return {"job_id": job_id, "status": "job_not_eligible"}
+
         if not job.job_description:
             return {"job_id": job_id, "status": "no_description"}
 
@@ -33,6 +38,8 @@ class JobProcessingService:
         existing = await self.db.get(JobProcessed, job_id)
         if existing and existing.jd_hash == content_hash:
             logger.info(f"[job] job={job_id} unchanged, skipping")
+            if not await is_job_posted(self.db, job_id):
+                return {"job_id": job_id, "status": "job_not_eligible"}
             await self._mark_job_processed(job_id, True)
             return {"job_id": job_id, "status": "unchanged"}
 
@@ -58,6 +65,10 @@ class JobProcessingService:
                 embedding_vector = self.embedder.generate(cleaned)
             except Exception as e:
                 logger.error(f"[embeddings] failed for job={job_id}: {e}")
+
+        if not await is_job_posted(self.db, job_id):
+            logger.info(f"[job] discarding result for job={job_id}, status is not POSTED")
+            return {"job_id": job_id, "status": "job_not_eligible"}
 
         await self._store_result(
             job_id=job_id,

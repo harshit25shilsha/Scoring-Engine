@@ -110,10 +110,14 @@ $syncResult = Invoke-RestMethod `
 $syncResult
 ```
 
-This calls candidate sync first, then job sync. Each result includes `entity`, `mode`, `synced_count`, and `status`. The sync copies only:
+This calls candidate sync first, then job sync. Each result includes `entity`, `mode`, `synced_count`, and `status`. Content synchronization selects:
 
 - candidates with `active_status = 1` and not rejected;
 - jobs with `job_status = 1`.
+
+After the JD content upsert, job sync separately fetches the latest `job_id` and `jobs_posted_status` for every source job, including jobs where `job_status = 0`. It updates only the status of matching existing PostgreSQL rows; it does not create missing historical JD rows or reprocess JD content. Incremental job sync performs this full status reconciliation even when the changed job is not returned by the content query.
+
+The first successful snapshot that sees a job in any status other than `POSTED` starts its 24-hour local retention timer. If it returns to `POSTED`, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `alembic upgrade head` before deploying this behavior to create the tracking table.
 
 The candidate source table must provide a resume filename and S3 URL for each candidate you intend to process. The job source table must provide a non-empty job description.
 
@@ -123,7 +127,7 @@ For subsequent imports, use:
 Invoke-RestMethod -Method Post -Uri "${baseUrl}/sync/incremental/all" -Headers $headers
 ```
 
-Incremental sync checks the source `updated_at` against the saved per-entity cursor in PostgreSQL. Syncing changed rows does not automatically clear their `resume_processed`/`jd_processed` flags. If an already-processed record changes and needs updated extracted data, explicitly call its single-record processing endpoint.
+Incremental content sync checks source `updated_at` against the saved per-entity cursor in PostgreSQL; job posting-status reconciliation is independent of that content filter. Syncing changed rows does not automatically clear their `resume_processed`/`jd_processed` flags. If already-processed content changes and needs updated extracted data, explicitly call its single-record processing endpoint. A posting-status-only change does not require reprocessing.
 
 ### 2. Process resumes
 
@@ -198,17 +202,18 @@ Invoke-RestMethod `
 
 The service:
 
-1. Loads `JobRaw.job_description`.
-2. Returns `no_description` if it is empty; returns `not_found` for an unknown job ID.
-3. Hashes the original text. If unchanged, it reports `unchanged` and sets `jd_processed=true`.
+1. Loads the raw job and verifies its current `jobs_posted_status` is `POSTED`. Other statuses return `job_not_eligible` before Groq or embedding work.
+2. Loads `JobRaw.job_description`; returns `no_description` if it is empty or `not_found` for an unknown job ID.
+3. Hashes the original text. If unchanged, it rechecks the posting status before reporting `unchanged` and setting `jd_processed=true`.
 4. Cleans the text and passes up to 24,000 characters to Groq, preserving its beginning and ending when truncation is needed.
 5. Extracts job title, required/preferred skills, experience range, education requirements, responsibilities, employment type, and summary.
 6. Supplements required skills with deterministic known-skill matches, keeping LLM-preferred skills out of the required set.
 7. Marks skills extraction as uncertain when the description is at least 150 characters, structured output exists, and no required skills were found.
-8. Generates an embedding and stores the cleaned description, structured JSON, vector, hash, status, error, and processing time in `job_processed`.
-9. Sets `jobs_raw.jd_processed=true` only when structured extraction succeeds.
+8. Generates an embedding when structured output is available.
+9. Rechecks posting status before storing the result; if the job is no longer posted, it discards the generated result.
+10. Otherwise, stores the cleaned description, structured JSON, vector, hash, status, error, and processing time in `job_processed`, and sets `jobs_raw.jd_processed=true` only when structured extraction succeeds.
 
-Possible single-job statuses are `structured`, `parsed_only`, `unchanged`, `no_description`, and `not_found`. A `parsed_only` job remains pending for the normal batch process. Retry stored parsed-only job extractions with:
+Possible single-job statuses are `structured`, `parsed_only`, `unchanged`, `no_description`, `not_found`, and `job_not_eligible`. A `parsed_only` job remains pending but is retried only while its posting status is `POSTED`. Retry stored parsed-only job extractions with:
 
 ```powershell
 Invoke-RestMethod `
@@ -226,11 +231,11 @@ Invoke-RestMethod `
   -Headers $headers
 ```
 
-Job batches are sequential and use `GROQ_BATCH_DELAY_SECONDS` between attempts.
+Job batches are sequential, process only `POSTED` JDs, and use `GROQ_BATCH_DELAY_SECONDS` between attempts. Single-job processing and failed-structuring retries also skip non-posted jobs.
 
 ### 4. Generate scores
 
-There are three explicit scoring stages. The job description and candidate resumes must have structured output before they can be used:
+There are three explicit scoring stages. The job description and candidate resumes must have structured output before they can be used, and the job must have `jobs_posted_status = 'POSTED'`. This exact field is the scoring-eligibility source of truth; `job_status` is not an additional scoring condition. Automatic and direct scoring stages check eligibility. A non-posted job is skipped, while its historical job and score rows are retained.
 
 ```powershell
 # Stage 1: rule scores for all structured resumes against this job
@@ -265,6 +270,8 @@ overall_score =
 ```
 
 The two final weights are applied directly and are not normalized by the service; configure them to sum to 1 if you expect a 0–100 weighted average.
+
+Before committing final scores, the service refreshes the job's posting status and rolls back finalization if the status changed away from `POSTED` during scoring. Ranked-candidate retrieval checks status before consulting the cache and again before returning results, so cached rankings are not served for inactive jobs. Status changes invalidate the job's cached ranking variants.
 
 For a one-call rule → semantic → final sequence, use the rescore endpoint:
 
@@ -329,11 +336,13 @@ Starting the API also starts three APScheduler interval jobs:
 |---|---|---|
 | Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Sync candidates, then jobs. |
 | Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Process pending resumes, then pending jobs. |
-| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Score jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
+| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Score posted jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
 
-The processing schedule runs only pending records based on raw processing flags. The scoring schedule considers jobs marked `jd_processed=true` and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
+The processing schedule runs only pending records based on raw processing flags. The scoring schedule considers jobs marked `jd_processed=true`, with `jobs_posted_status = 'POSTED'`, and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
 
 These are interval jobs, not a guaranteed startup pipeline. Run initial sync and first processing manually when bringing up a new database. Each scheduler job prevents overlap within the current process, but multiple application replicas have independent schedulers and may repeat work. Scheduler activity is logged with `[scheduler]` prefixes.
+
+Posting status is synchronized during each initial or incremental job sync. Since reconciliation runs on the sync schedule, a MySQL status change may remain reflected in PostgreSQL until the next successful sync; the 24-hour cleanup runs as part of that job sync.
 
 ## Check processing state and troubleshoot
 

@@ -8,10 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.config.logging import logger
-from app.database.models import CandidateJobScore, ResumeProcessed, JobProcessed
+from app.database.models import CandidateJobScore, JobRaw, ResumeProcessed, JobProcessed
 from app.llm.semantic_matcher import SemanticMatcher
 
 from app.scoring.similarity import blend_fallback_score
+from app.services.job_eligibility import is_job_posted
 
 class SemanticScoringService:
     def __init__(self, db: AsyncSession, matcher: Optional[SemanticMatcher] = None):
@@ -29,6 +30,12 @@ class SemanticScoringService:
         return await asyncio.to_thread(self.matcher.compare, candidate_structured, job_structured) or {}
 
     async def generate_semantic_scores_for_job(self, job_id: int) -> dict:
+        job_raw = await self.db.get(JobRaw, job_id)
+        if job_raw is None:
+            return {"job_id": job_id, "status": "job_not_ready"}
+        if not await is_job_posted(self.db, job_id):
+            return {"job_id": job_id, "status": "job_not_eligible"}
+
         job_processed = await self.db.get(JobProcessed, job_id)
         if job_processed is None or not job_processed.structured_json:
             return {"job_id": job_id, "status": "job_not_ready"}

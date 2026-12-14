@@ -13,6 +13,7 @@ from app.scoring.rule_engine import (
     score_skills, score_experience, score_education, score_location,
 )
 from app.scoring.similarity import similarity_to_percentage
+from app.services.job_eligibility import is_job_posted
 
 
 class RuleScoringService:
@@ -21,9 +22,14 @@ class RuleScoringService:
 
     async def score_job_against_all_candidates(self, job_id: int) -> dict:
         job_raw = await self.db.get(JobRaw, job_id)
+        if job_raw is None:
+            return {"job_id": job_id, "status": "job_not_ready"}
+        if not await is_job_posted(self.db, job_id):
+            return {"job_id": job_id, "status": "job_not_eligible"}
+
         job_processed = await self.db.get(JobProcessed, job_id)
 
-        if job_raw is None or job_processed is None or not job_processed.structured_json:
+        if job_processed is None or not job_processed.structured_json:
             return {"job_id": job_id, "status": "job_not_ready"}
 
         job_structured = json.loads(job_processed.structured_json)

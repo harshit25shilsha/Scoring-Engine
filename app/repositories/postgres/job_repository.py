@@ -1,11 +1,15 @@
 from datetime import datetime, timezone
 from typing import Sequence
 
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import JobRaw
+from app.config.logging import logger
+from app.database.models import JobRaw, JobStatusRetention
 from app.utils.coercion import to_bool
+
+STATUS_SYNC_BATCH_SIZE = 500
 
 
 class JobRepository:
@@ -56,3 +60,76 @@ class JobRepository:
         await self.db.execute(stmt)
         await self.db.commit()
         return len(rows)
+
+    async def update_posting_statuses(self, statuses: Sequence[dict]) -> list[int]:
+        if not statuses:
+            return []
+
+        updated_job_ids = []
+        observed_at = datetime.now(timezone.utc)
+        try:
+            for offset in range(0, len(statuses), STATUS_SYNC_BATCH_SIZE):
+                batch = statuses[offset : offset + STATUS_SYNC_BATCH_SIZE]
+                job_ids = [row["job_id"] for row in batch]
+                result = await self.db.execute(
+                    select(JobRaw.job_id, JobRaw.jobs_posted_status).where(
+                        JobRaw.job_id.in_(job_ids)
+                    )
+                )
+                current_statuses = dict(result.all())
+                existing_job_ids = set(current_statuses)
+                changed_rows = [
+                    row for row in batch
+                    if row["job_id"] in current_statuses
+                    and current_statuses[row["job_id"]] != row["jobs_posted_status"]
+                ]
+
+                if changed_rows:
+                    await self.db.execute(
+                        text("""
+                            UPDATE jobs_raw
+                            SET jobs_posted_status = :jobs_posted_status
+                            WHERE job_id = :job_id
+                        """),
+                        changed_rows,
+                    )
+                    updated_job_ids.extend(row["job_id"] for row in changed_rows)
+
+                posted_job_ids = [
+                    row["job_id"] for row in batch
+                    if row["job_id"] in existing_job_ids
+                    and row["jobs_posted_status"] == "POSTED"
+                ]
+                if posted_job_ids:
+                    await self.db.execute(
+                        delete(JobStatusRetention).where(
+                            JobStatusRetention.job_id.in_(posted_job_ids)
+                        )
+                    )
+
+                non_posted_rows = [
+                    {
+                        "job_id": row["job_id"],
+                        "non_posted_since": observed_at,
+                    }
+                    for row in batch
+                    if row["job_id"] in existing_job_ids
+                    and row["jobs_posted_status"] != "POSTED"
+                ]
+                if non_posted_rows:
+                    await self.db.execute(
+                        text("""
+                            INSERT INTO job_status_retention (job_id, non_posted_since)
+                            VALUES (:job_id, :non_posted_since)
+                            ON CONFLICT (job_id) DO NOTHING
+                        """),
+                        non_posted_rows,
+                    )
+
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception("[job status sync] failed to reconcile posting statuses")
+            raise
+
+        return updated_job_ids

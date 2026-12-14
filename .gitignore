@@ -9,7 +9,8 @@ __pycache__/
 .pytest_cache/
 logs/
 document.md
-tests/
+tests/*
+!tests/test_job_posting_status.py
 DEPLOYMENT_SUMMARY.md
 SCORING_FIX_ANALYSIS.md
 .coverage

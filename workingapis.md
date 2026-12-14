@@ -191,13 +191,15 @@ These routes share the `scoring` tag and are mounted in `app/main.py` with the *
 
 **Inputs:** `job_id` path parameter; no request body.
 
-**Preconditions:** `jobs_raw` and `job_processed` records must exist, and the processed job must have `structured_json`. Candidate rows need structured resumes in `resume_processed`.
+**Preconditions:** `jobs_raw.jobs_posted_status` must equal `POSTED`; `job_processed` must have `structured_json`. Candidate rows need structured resumes in `resume_processed`.
 
 **What it does:** Compares required/preferred skills, experience, education, and location. It also reads pgvector embedding similarity and stores a score row/evidence for each processable candidate/job pair.
 
 **Successful response:** Includes `job_id`, `status=completed`, `scored`, and `skipped`.
 
 **Not ready response:** `{"job_id": ..., "status": "job_not_ready"}` if the raw/processed job or JD structure is missing.
+
+**Ineligible response:** `{"job_id": ..., "status": "job_not_eligible"}` if the posting status is not `POSTED`.
 
 **Does not do:** It does not produce the final score; semantic scoring and finalization are separate stages.
 
@@ -209,11 +211,13 @@ These routes share the `scoring` tag and are mounted in `app/main.py` with the *
 
 **Inputs:** `job_id` path parameter; no request body.
 
-**Preconditions:** The job must have structured JSON and candidate/job score rows with rule scores.
+**Preconditions:** The job must have `jobs_posted_status = 'POSTED'`, structured JSON, and candidate/job score rows with rule scores.
 
 **What it does:** Selects pending rows, ranks candidates using rule score and embedding similarity, and sends only eligible top candidates to the semantic LLM review. Other pending rows receive a blend of rule score and embedding similarity. Results include semantic score, strengths/weaknesses, recommendation, and score source as applicable.
 
 **Responses:** `job_not_ready` if the JD is not ready; otherwise a completed summary with `llm_reviewed`, `llm_failed`, and `fallback_scored`. If nothing is pending, the counts are zero.
+
+**Ineligible response:** `{"job_id": ..., "status": "job_not_eligible"}` if the posting status is not `POSTED`.
 
 **Does not do:** It does not calculate `overall_score`; call finalization afterward.
 
@@ -225,9 +229,13 @@ These routes share the `scoring` tag and are mounted in `app/main.py` with the *
 
 **Inputs:** `job_id` path parameter; no request body.
 
-**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, saves `overall_score`, then invalidates cached rankings for the job.
+**Precondition:** `jobs_posted_status` must equal `POSTED`.
+
+**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, saves `overall_score`, then invalidates cached rankings for the job. It refreshes posting status before commit and rolls back if the job is no longer posted.
 
 **Successful response:** `job_id`, `status=completed`, and `finalized` row count. Rows missing either input score are not finalized.
+
+**Ineligible response:** `{"job_id": ..., "status": "job_not_eligible"}` if the job is not posted at entry or becomes inactive before finalization commits.
 
 ### `GET /jobs/{job_id}/candidates` — Get ranked candidates
 
@@ -247,9 +255,11 @@ These routes share the `scoring` tag and are mounted in `app/main.py` with the *
 | `sort_by` | `overall_score` | `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. Unknown values fall back to `overall_score`. |
 | `sort_order` | `desc` | `desc` sorts descending; any other value selects ascending in the current implementation. |
 
-**What it does:** Selects rows with non-null overall scores, applies the score filter and sort, paginates, and returns score evidence and recommendation fields. Redis may serve a cached response; cache failure falls back to PostgreSQL.
+**What it does:** Requires the current posting status to be `POSTED`, selects rows with non-null overall scores, applies the score filter and sort, paginates, and returns score evidence and recommendation fields. Posting status is refreshed before cache lookup and rechecked before returning results. Redis may serve a cached response; cache failure falls back to PostgreSQL.
 
 **Response shape:** Job ID, total candidate count, requested page/page size, total pages, and `results`. Each result includes component scores, overall score, matched/missing skills, evidence, strengths, weaknesses, recommendation, score source, and override metadata.
+
+**Inactive job response:** Returns `status=job_not_eligible` with zero candidates and an empty `results` list. Historical job and score rows are retained but are not returned as current rankings.
 
 ### `GET /groq-budget` — Get Groq budget status
 
@@ -267,7 +277,7 @@ These routes share the `scoring` tag and are mounted in `app/main.py` with the *
 
 All sync endpoints require **Backend** access and take no request body or path/query parameters.
 
-The source repositories read active MySQL rows, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate sync excludes inactive/rejected candidates; job sync selects active jobs. See [architecture.md](./architecture.md) for source filters, cursor behavior, and field mapping.
+The source repositories read content rows from MySQL, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate sync excludes inactive/rejected candidates; JD content sync selects jobs with `job_status = 1`. After each initial or incremental job content sync, a separate full-source query reads every `job_id` and `jobs_posted_status` without a `job_status` filter. It updates only the posting status of matching existing PostgreSQL rows; it does not create missing JDs or trigger reprocessing. Non-`POSTED` jobs are tracked from their first successful status observation and purged on a later sync after 24 hours; their score rows are retained. Only `jobs_posted_status = 'POSTED'` makes a job eligible for scoring or JD processing. See [architecture.md](./architecture.md) for reconciliation and retention details.
 
 ### `POST /sync/initial/candidates` — Initial candidate sync
 
@@ -277,9 +287,9 @@ The source repositories read active MySQL rows, upsert them into PostgreSQL raw 
 
 ### `POST /sync/initial/jobs` — Initial job sync
 
-**Purpose:** Import all eligible jobs from MySQL into `jobs_raw`.
+**Purpose:** Upsert job content selected by the existing `job_status = 1` MySQL query, then reconcile the posting status of all source jobs into matching existing `jobs_raw` records. Status reconciliation does not insert missing jobs or reprocess JD content.
 
-**Response:** One sync result with `entity=job`, `mode=initial`, `synced_count`, and `status=success`.
+**Response:** One sync result with `entity=job`, `mode=initial`, `synced_count`, and `status=success`. `synced_count` counts content rows upserted, not status-only updates.
 
 ### `POST /sync/initial/all` — Initial full sync
 
@@ -295,9 +305,9 @@ The source repositories read active MySQL rows, upsert them into PostgreSQL raw 
 
 ### `POST /sync/incremental/jobs` — Incremental job sync
 
-**Purpose:** Import eligible jobs whose source `updated_at` is later than the saved job cursor.
+**Purpose:** Upsert job content whose source `updated_at` is later than the saved job cursor, then reconcile posting statuses from a full, unfiltered source snapshot. Thus a posting-status-only change is synchronized even if the JD content query does not return the row.
 
-**Response:** One sync result with `entity=job`, `mode=incremental`, and the synced count.
+**Response:** One sync result with `entity=job`, `mode=incremental`, and the content-row synced count. The cursor advances only after status reconciliation succeeds.
 
 ### `POST /sync/incremental/all` — Incremental full sync
 
@@ -353,13 +363,15 @@ All job-processing routes require **Backend** access.
 
 **Inputs:** `job_id` path parameter; no request body.
 
+**Precondition:** `jobs_posted_status` must equal `POSTED`; the current status is read before processing and checked again before the result is stored.
+
 **Processing:** Loads the raw job description from `jobs_raw`, checks its SHA-256 hash, cleans it, calls Groq for structured JD data, supplements required skills with deterministic skill detection while keeping preferred skills separate, and generates an embedding when structured output is available. Saves the result in `job_processed`.
 
-**Response statuses:** `structured`, `parsed_only`, `unchanged`, `no_description`, or `not_found`. A structured job is marked `jd_processed=true`; parsed-only output is retained but remains pending for retry/processing.
+**Response statuses:** `structured`, `parsed_only`, `unchanged`, `no_description`, `not_found`, or `job_not_eligible`. A structured job is marked `jd_processed=true`; parsed-only output is retained but remains pending for retry/processing.
 
 ### `POST /process-job/batch` — Process Job Batch
 
-**Purpose:** Process all raw jobs with `jd_processed=false` and a non-null description.
+**Purpose:** Process only posted raw jobs with `jd_processed=false` and a non-null description.
 
 **Inputs:** None.
 
@@ -369,11 +381,11 @@ All job-processing routes require **Backend** access.
 
 ### `POST /process-job/retry-failed` — Retry Failed Jobs
 
-**Purpose:** Retry Groq structuring for job rows already stored with `parse_status=PARSED_ONLY`.
+**Purpose:** Retry Groq structuring for posted job rows already stored with `parse_status=PARSED_ONLY`.
 
 **Inputs:** None.
 
-**What it does:** Reuses the cleaned JD; it does not fetch or clean the description again. On success it stores structured output and an embedding, changes status to `STRUCTURED`, clears the parse error, and marks the raw job processed.
+**What it does:** Reuses the cleaned JD; it does not fetch or clean the description again. On success it stores structured output and an embedding, changes status to `STRUCTURED`, clears the parse error, and marks the raw job processed. Non-posted jobs are skipped.
 
 **Response:** `total_pending`, `succeeded`, and `failed` counts.
 
@@ -418,7 +430,7 @@ Both routes are mounted with the backend-wide `read_write` requirement. The manu
 5. Finalizes overall scores and invalidates ranked-result cache entries.
 6. Releases the lock in a `finally` block.
 
-**Response:** `job_id`, `status=completed`, and nested `rule`, `semantic`, and `final` results.
+**Response:** `job_id`, `status=completed`, and nested `rule`, `semantic`, and `final` results. A non-posted job is skipped by each scoring service; its nested stage responses report `status=job_not_eligible`.
 
 **Errors:** HTTP 429 when the configured budget is insufficient or a rescore lock is already held. A missing/unstructured job can return a nested `job_not_ready` result from the rule or semantic stage rather than a route-level not-found response.
 

@@ -36,3 +36,11 @@ class JobRepository:
         """)
         result = await self.db.execute(query, {"since": since})
         return [dict(row._mapping) for row in result]
+
+    async def get_all_posting_statuses(self) -> Sequence[dict]:
+        query = text("""
+            SELECT job_id, jobs_posted_status
+            FROM jobs
+        """)
+        result = await self.db.execute(query)
+        return [dict(row._mapping) for row in result]

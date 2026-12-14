@@ -8,6 +8,7 @@ from app.config.logging import logger
 from app.database.models import CandidateRaw, JobRaw
 from app.services.resume_processing_service import ResumeProcessingService
 from app.services.job_processing_service import JobProcessingService
+from app.services.job_eligibility import is_job_posted
 
 FETCH_CONCURRENCY = 5  # concurrent S3 downloads/extractions — I/O-bound, no Groq involved
 
@@ -141,13 +142,13 @@ class BatchProcessingService:
         logger.info(f"[batch-parallel] resume backfill complete — {summary}")
         return summary
 
-    # process_all_jobs() stays unchanged — no S3/download step, so parallelizing it
-    # wouldn't help; job processing is already fast since JD text is already in the DB.
+    # Job descriptions are already in PostgreSQL, so parallel fetching would not help.
     async def process_all_jobs(self) -> dict:
         result = await self.db.execute(
             select(JobRaw.job_id).where(
                 JobRaw.jd_processed.is_(False),
                 JobRaw.job_description.is_not(None),
+                JobRaw.jobs_posted_status == "POSTED",
             )
         )
         job_ids = [row[0] for row in result.all()]
@@ -162,7 +163,7 @@ class BatchProcessingService:
 
                 if status in ("structured", "parsed_only"):
                     succeeded.append(job_id)
-                elif status in ("unchanged", "no_description"):
+                elif status in ("unchanged", "no_description", "job_not_eligible"):
                     skipped.append(job_id)
                 else:
                     failed.append({"job_id": job_id, "reason": status})
@@ -194,7 +195,12 @@ class BatchProcessingService:
         import json as _json
 
         result = await self.db.execute(
-            sa_select(JobProcessed).where(JobProcessed.parse_status == "PARSED_ONLY")
+            sa_select(JobProcessed)
+            .join(JobRaw, JobRaw.job_id == JobProcessed.job_id)
+            .where(
+                JobProcessed.parse_status == "PARSED_ONLY",
+                JobRaw.jobs_posted_status == "POSTED",
+            )
         )
         pending = result.scalars().all()
 
@@ -204,8 +210,24 @@ class BatchProcessingService:
 
         for row in pending:
             try:
+                job = await self.db.get(JobRaw, row.job_id)
+                if job is None:
+                    continue
+                if not await is_job_posted(self.db, row.job_id):
+                    logger.info(
+                        f"[retry] skipping job={row.job_id}, status is not POSTED"
+                    )
+                    continue
+
                 structured = self.job_service.extractor.extract(row.cleaned_jd)
                 embedding_vector = self.job_service.embedder.generate(row.cleaned_jd)
+
+                if not await is_job_posted(self.db, row.job_id):
+                    logger.info(
+                        f"[retry] discarding result for job={row.job_id}, "
+                        "status is not POSTED"
+                    )
+                    continue
 
                 row.structured_json = _json.dumps(structured)
                 row.embedding = embedding_vector

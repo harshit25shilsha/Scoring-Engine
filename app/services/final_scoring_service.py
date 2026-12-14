@@ -6,7 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.config.logging import logger
-from app.database.models import CandidateJobScore
+from app.database.models import CandidateJobScore, JobRaw
+from app.services.job_eligibility import is_job_posted
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
 
 
@@ -14,7 +15,30 @@ class FinalScoringService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    async def _refresh_job_posting_status(self, job_raw: JobRaw) -> bool:
+        return await is_job_posted(self.db, job_raw.job_id)
+
+    @staticmethod
+    def _empty_ranked_candidates(
+        job_id: int, page: int, page_size: int, status: str
+    ) -> dict:
+        return {
+            "job_id": job_id,
+            "status": status,
+            "total_candidates": 0,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": 0,
+            "results": [],
+        }
+
     async def finalize_scores_for_job(self, job_id: int) -> dict:
+        job_raw = await self.db.get(JobRaw, job_id)
+        if job_raw is None:
+            return {"job_id": job_id, "status": "job_not_ready"}
+        if not await self._refresh_job_posting_status(job_raw):
+            return {"job_id": job_id, "status": "job_not_eligible"}
+
         result = await self.db.execute(
             select(CandidateJobScore).where(
                 CandidateJobScore.job_id == job_id,
@@ -33,6 +57,11 @@ class FinalScoringService:
             score_row.overall_score = round(overall, 2)
             score_row.generated_at = datetime.now(timezone.utc)
             updated += 1
+
+        if not await self._refresh_job_posting_status(job_raw):
+            await self.db.rollback()
+            await invalidate_ranked_candidates_cache(job_id)
+            return {"job_id": job_id, "status": "job_not_eligible"}
 
         await self.db.commit()
         logger.info(f"[final-score] job={job_id} finalized={updated}")
@@ -87,8 +116,20 @@ class FinalScoringService:
         sort_by: str = "overall_score",
         sort_order: str = "desc",
     ) -> dict:
+        job_raw = await self.db.get(JobRaw, job_id)
+        if job_raw is None:
+            return self._empty_ranked_candidates(job_id, page, page_size, "job_not_found")
+        if not await self._refresh_job_posting_status(job_raw):
+            await invalidate_ranked_candidates_cache(job_id)
+            return self._empty_ranked_candidates(job_id, page, page_size, "job_not_eligible")
+
         cached = await get_cached_ranked_candidates(job_id, page, page_size, min_score, sort_by, sort_order)
         if cached is not None:
+            if not await self._refresh_job_posting_status(job_raw):
+                await invalidate_ranked_candidates_cache(job_id)
+                return self._empty_ranked_candidates(
+                    job_id, page, page_size, "job_not_eligible"
+                )
             logger.info(f"[cache] hit for job={job_id} page={page}")
             return cached
 
@@ -150,6 +191,10 @@ class FinalScoringService:
             "total_pages": (total + page_size - 1) // page_size,
             "results": results,
         }
+
+        if not await self._refresh_job_posting_status(job_raw):
+            await invalidate_ranked_candidates_cache(job_id)
+            return self._empty_ranked_candidates(job_id, page, page_size, "job_not_eligible")
 
         await set_cached_ranked_candidates(job_id, page, page_size, min_score, sort_by, sort_order, response)
         return response

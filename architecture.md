@@ -11,7 +11,9 @@ Client / scheduler
 FastAPI routes (app/main.py) -- API-key auth for protected router groups
         |
         +--> Sync services --> MySQL source repositories
-        |                     --> PostgreSQL raw upserts + sync_metadata
+        |                     --> PostgreSQL candidate/job content upserts
+        |                     --> full job posting-status snapshot + status-only updates
+        |                     --> sync_metadata
         |
         +--> Processing services
         |       CandidateRaw --> S3 --> PDF/DOCX extraction --> clean text
@@ -50,21 +52,28 @@ Candidate and job sync are separate services, both accessible as manual routes a
 ### Initial sync
 
 1. `CandidateSyncService.run_initial_migration()` or `JobSyncService.run_initial_migration()` opens source MySQL and target PostgreSQL sessions.
-2. The MySQL repository selects active records:
+2. The content queries select:
    - candidates: `active_status = 1`, excluding rejected rows (`is_rejected = 0 OR NULL`);
-   - jobs: `job_status = 1`.
-3. The selected columns are mapped to PostgreSQL `CandidateRaw` or `JobRaw`.
-4. PostgreSQL uses `INSERT ... ON CONFLICT` on the source entity ID. Existing raw fields are updated; new records are inserted. The returned count is the number of source rows passed to the upsert.
-5. `sync_metadata` is upserted with the entity's sync-start timestamp.
+   - jobs: `job_status = 1` for the existing JD content synchronization.
+3. Selected columns are mapped to PostgreSQL `CandidateRaw` or `JobRaw`. PostgreSQL uses `INSERT ... ON CONFLICT` on the source entity ID. Existing raw fields are updated; new records are inserted.
+4. After the JD content upsert, job sync fetches every source `job_id` and `jobs_posted_status`, without filtering on `job_status`. PostgreSQL updates only `jobs_posted_status` for matching existing `jobs_raw` records, in batches. This status reconciliation does not insert missing jobs, alter JD content/processing metadata, or trigger extraction or embeddings.
+5. For each existing job whose status is not `POSTED`, `job_status_retention` records when that state was first observed. A `POSTED` status clears the timer. Changed jobs have their cached rankings invalidated.
+6. Job sync purges due records before updating `sync_metadata`. The sync result count continues to describe content rows passed to the upsert, not status-only updates or purges.
 
 ### Incremental sync
 
 1. The sync service reads `sync_metadata.last_sync_time`; if no timestamp exists, it uses the Unix epoch.
 2. `to_mysql_naive()` interprets naive timestamps as UTC, converts to `MYSQL_TIMEZONE`, then strips timezone information for the source query.
-3. The MySQL repository applies the same active/rejection filter and `updated_at > :since`.
-4. The rows are upserted into PostgreSQL and the saved cursor is advanced to the current sync-start timestamp.
+3. Content synchronization selects changed candidates using the existing active/rejection filters and changed jobs using `job_status = 1 AND updated_at > :since`.
+4. Content rows are upserted. After the JD content upsert, job sync again fetches a full, unfiltered job ID/status snapshot and updates only the posting-status field for matching PostgreSQL rows. A posting-status-only change therefore does not require the JD content query to return that job and does not trigger reprocessing.
+5. The retention cleanup runs after reconciliation. Once a job has remained in any status other than `POSTED` for 24 hours from its first successful observation, cleanup deletes its `jobs_raw` and `job_processed` rows (including the embedding) and invalidates cached rankings. If the job returns to `POSTED` before the deadline, its timer is canceled. `candidate_job_scores` are deliberately retained for history.
+6. The saved cursor is advanced only after the content sync, posting-status reconciliation, and due cleanup succeed. If snapshot retrieval or validation fails, the status update is not applied and the cursor is not advanced. Jobs absent from PostgreSQL are not created by status reconciliation; the existing content query remains responsible for inserting JD records.
 
 The MySQL source schema is external to this repository. The expected table names and selected columns are explicit in `app/repositories/mysql/candidate_repository.py` and `job_repository.py`. PostgreSQL raw records retain sync and processing flags; the sync upsert does not reset those flags when a source row changes. Hash checks prevent unnecessary reprocessing when a process endpoint is run, but the automatic pending batches select rows whose processing flag is false.
+
+`jobs_posted_status` is the single scoring-eligibility condition: only the exact value `POSTED` is eligible. The `job_status` filter above remains part of the existing JD content query; it is not an additional scoring condition. Posting-status reconciliation preserves historical rows and scores and does not change `jd_processed`, JD content, or embeddings.
+
+The retention clock starts when the new code first observes a non-`POSTED` status in a successful full snapshot; the current MySQL sync does not persist a source expiration timestamp. Thus already-expired local rows start their 24-hour grace period on their first successful reconciliation after this migration. Jobs in the grace period are not processed: batch, retry, and single-job processing all require `POSTED`. Retained `candidate_job_scores` continue to reference the old `job_id`, but the deleted local JD metadata is no longer available for joining; a reposted job with a new ID is a separate record.
 
 ### Sync endpoints
 
@@ -103,16 +112,17 @@ Stored parse statuses include `STRUCTURED`, `PARSED_ONLY`, `UNSUPPORTED_FORMAT`,
 
 ## Job-description processing flow
 
-1. `JobProcessingService.process_job(job_id)` loads `JobRaw`; missing job or description returns `not_found` or `no_description`.
+1. `JobProcessingService.process_job(job_id)` loads `JobRaw` and checks that its current `jobs_posted_status` is `POSTED`; missing jobs return `not_found`, and other statuses return `job_not_eligible`.
 2. SHA-256 of the original description is compared to `JobProcessed.jd_hash`. An unchanged description is skipped and `jd_processed` is set true.
 3. The description is cleaned and passed through `JDExtractor`, which uses the Groq client and a 24,000-character input preparation limit that retains head and tail.
 4. Deterministic known-skill extraction supplements required skills but deliberately excludes skills categorized as preferred by the LLM. Skills are normalized/deduplicated.
 5. For sufficiently long descriptions (at least 150 characters) with structured output but no required skills, `skills_extraction_uncertain` is set.
 6. A Sentence-Transformers embedding is generated if structured output exists. Embedding failure is logged while the structured result remains stored.
-7. `JobProcessed` receives cleaned text, structured JSON, embedding, hash, status, error, uncertainty flag, and processing timestamp.
-8. The raw job is marked `jd_processed = true` only when structured extraction succeeds. A `PARSED_ONLY` row remains eligible for normal pending processing; `/process-job/retry-failed` separately retries structured extraction for stored `PARSED_ONLY` job rows.
+7. Posting status is checked again before saving the generated result; if it changed away from `POSTED`, the result is discarded.
+8. Otherwise, `JobProcessed` receives cleaned text, structured JSON, embedding, hash, status, error, uncertainty flag, and processing timestamp.
+9. The raw job is marked `jd_processed = true` only when structured extraction succeeds. A `PARSED_ONLY` row is retried by `/process-job/retry-failed` only while its job remains `POSTED`.
 
-`POST /process-job/batch` processes raw jobs with `jd_processed = false` and a non-null description sequentially, with the same configured delay. Individual processing is `POST /process-job/{job_id}`.
+`POST /process-job/batch` processes only posted raw jobs with `jd_processed = false` and a non-null description sequentially, with the same configured delay. `POST /process-job/retry-failed` and `POST /process-job/{job_id}` also skip non-posted jobs.
 
 ## Skill extraction and normalization
 
@@ -168,9 +178,9 @@ overall_score =
 
 The code does not normalize these two weights. The endpoint invalidates cached rankings for the job after committing.
 
-`GET /jobs/{job_id}/candidates` returns overall-scored rows, optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. Unknown sort fields fall back to `overall_score`. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination.
+`GET /jobs/{job_id}/candidates` returns overall-scored rows, optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. Unknown sort fields fall back to `overall_score`. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
 
-Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize and manual override operations invalidate variants for the job.
+Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize, manual override, and posting-status changes invalidate variants for the job.
 
 ### Manual score override behavior
 
@@ -178,7 +188,7 @@ Redis caches ranking response variants by job, page, page size, minimum score, s
 
 ## Automatic scoring and manual rescore
 
-`AutoScoringService` finds processed jobs with candidate pairs missing an overall score, prioritizes jobs with the fewest remaining candidate pairs, and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. It runs rule scoring, semantic scoring, and finalization sequentially for each selected job. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
+`AutoScoringService` selects only jobs with `jd_processed = true`, `jobs_posted_status = 'POSTED'`, and candidate pairs missing an overall score. It prioritizes jobs with the fewest remaining candidate pairs and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. Rule, semantic, and final scoring services independently check the current posting status. Finalization refreshes the status again before commit and rolls back if the job is no longer posted. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
 
 `POST /jobs/{job_id}/rescore` performs those same three operations for one job. It checks the Groq budget, acquires a Redis lock with `RESCORE_LOCK_TTL_SECONDS`, returns HTTP 429 if budget or lock prevents execution, and releases the lock in a `finally` block.
 
@@ -188,9 +198,9 @@ The application starts three APScheduler interval jobs:
 
 | Scheduled job | Interval setting | Work |
 |---|---|---|
-| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Candidate sync followed by job sync. |
-| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sequential resume batch followed by job batch. |
-| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Automatic scoring cycle. |
+| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Candidate sync followed by job sync and due non-posted-JD cleanup. |
+| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sequential resume batch followed by a job batch for posted JDs only. |
+| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Automatic scoring cycle; only posted jobs are eligible. |
 
 Each has `max_instances=1`, which prevents overlapping executions within this scheduler process. It does not coordinate across multiple app replicas. Scheduler errors are caught and logged by each wrapper; scheduled execution does not authenticate through HTTP routes.
 
@@ -202,6 +212,7 @@ All target tables are PostgreSQL tables defined in `app/database/models/` and ma
 |---|---|
 | `candidate_raw` | Source candidate fields, location/contact metadata, sync flags, `resume_processed`. |
 | `jobs_raw` | Source job fields/description, sync flags, `jd_processed`. |
+| `job_status_retention` | First successful local observation time for a non-`POSTED` job, used for the 24-hour purge. |
 | `sync_metadata` | Last successful sync cursor per entity (`candidate`, `job`). |
 | `resume_processed` | Extracted/cleaned resume text, structured JSON, vector, content hash, parse status/error/time. |
 | `job_processed` | Cleaned JD, structured JSON, vector, JD hash, extraction-uncertainty flag, parse status/error/time. |

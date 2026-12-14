@@ -41,6 +41,7 @@ class AutoScoringService:
                 GROUP BY jr2.job_id
             ) never_scored ON never_scored.job_id = jr.job_id
             WHERE jr.jd_processed = true
+              AND jr.jobs_posted_status = 'POSTED'
               AND (COALESCE(unscored.remaining, 0) + COALESCE(never_scored.missing, 0)) > 0
             ORDER BY total_remaining ASC
             LIMIT :limit

@@ -1,6 +1,6 @@
 # Scoring Engine
 
-Scoring Engine is an asynchronous FastAPI service that copies active candidates and jobs from a source MySQL database into PostgreSQL, processes resumes and job descriptions, and calculates candidate-to-job scores. It exposes protected REST endpoints and runs periodic sync, processing, and scoring jobs in the same application process.
+Scoring Engine is an asynchronous FastAPI service that copies candidates and selected job content from a source MySQL database into PostgreSQL, separately reconciles job posting statuses, processes resumes and job descriptions, and calculates candidate-to-job scores. It exposes protected REST endpoints and runs periodic sync, processing, and scoring jobs in the same application process.
 
 There is no web UI in this repository. Clients integrate through the API.
 
@@ -13,7 +13,7 @@ There is no web UI in this repository. Clients integrate through the API.
 
 ## Main capabilities
 
-- Initial and incremental candidate/job synchronization from MySQL to PostgreSQL.
+- Initial and incremental candidate/job content synchronization, full-snapshot posting-status reconciliation, and delayed local cleanup for non-posted jobs.
 - Resume download from S3, PDF/DOCX text extraction, LLM structuring, skill normalization, and embeddings.
 - Job-description structuring and embeddings.
 - Rule-based candidate/job scoring, selective LLM semantic reviews, fallback scores, and ranked results.

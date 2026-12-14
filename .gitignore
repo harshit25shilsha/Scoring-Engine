@@ -10,7 +10,9 @@ __pycache__/
 logs/
 document.md
 tests/*
+!tests/test_api_key_management.py
 !tests/test_job_posting_status.py
+!tests/test_skill_parser.py
 DEPLOYMENT_SUMMARY.md
 SCORING_FIX_ANALYSIS.md
 .coverage

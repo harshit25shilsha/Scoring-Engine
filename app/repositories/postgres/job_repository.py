@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Sequence
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import DateTime, bindparam, delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,7 +122,12 @@ class JobRepository:
                             INSERT INTO job_status_retention (job_id, non_posted_since)
                             VALUES (:job_id, :non_posted_since)
                             ON CONFLICT (job_id) DO NOTHING
-                        """),
+                        """).bindparams(
+                            bindparam(
+                                "non_posted_since",
+                                type_=DateTime(timezone=True),
+                            )
+                        ),
                         non_posted_rows,
                     )
 

@@ -13,6 +13,10 @@ tests/*
 !tests/test_api_key_management.py
 !tests/test_job_posting_status.py
 !tests/test_skill_parser.py
+!tests/test_execution_lock.py
+!tests/test_scheduler_pipeline.py
+!tests/test_processing_claim_service.py
+!tests/test_auto_scoring_reliability.py
 DEPLOYMENT_SUMMARY.md
 SCORING_FIX_ANALYSIS.md
 .coverage

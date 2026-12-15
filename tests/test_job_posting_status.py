@@ -281,6 +281,7 @@ async def test_automatic_selector_only_includes_posted_jobs_not_job_status():
 @pytest.mark.asyncio
 async def test_job_batch_and_retry_queries_skip_non_posted_jobs():
     db = SimpleNamespace(
+        commit=AsyncMock(),
         execute=AsyncMock(return_value=SimpleNamespace(
             all=lambda: [],
             scalars=lambda: SimpleNamespace(all=lambda: []),

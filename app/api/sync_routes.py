@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.config.logging import logger
+from app.api.workflow_execution import run_manual_workflow
 from app.schemas.sync import SyncResult
 from app.sync import CandidateSyncService, JobSyncService
 
@@ -19,7 +19,7 @@ job_sync_service = JobSyncService()
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_initial_candidates():
-    count = await candidate_sync_service.run_initial_migration()
+    count = await run_manual_workflow(candidate_sync_service.run_initial_migration)
     return SyncResult(entity="candidate", mode="initial", synced_count=count)
 
 
@@ -30,7 +30,7 @@ async def sync_initial_candidates():
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_initial_jobs():
-    count = await job_sync_service.run_initial_migration()
+    count = await run_manual_workflow(job_sync_service.run_initial_migration)
     return SyncResult(entity="job", mode="initial", synced_count=count)
 
 
@@ -41,8 +41,12 @@ async def sync_initial_jobs():
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_initial_all():
-    candidate_count = await candidate_sync_service.run_initial_migration()
-    job_count = await job_sync_service.run_initial_migration()
+    async def sync_all():
+        candidate_count = await candidate_sync_service.run_initial_migration()
+        job_count = await job_sync_service.run_initial_migration()
+        return candidate_count, job_count
+
+    candidate_count, job_count = await run_manual_workflow(sync_all)
     return [
         SyncResult(entity="candidate", mode="initial", synced_count=candidate_count),
         SyncResult(entity="job", mode="initial", synced_count=job_count),
@@ -58,7 +62,7 @@ async def sync_initial_all():
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_incremental_candidates():
-    count = await candidate_sync_service.run_incremental_sync()
+    count = await run_manual_workflow(candidate_sync_service.run_incremental_sync)
     return SyncResult(entity="candidate", mode="incremental", synced_count=count)
 
 
@@ -69,7 +73,7 @@ async def sync_incremental_candidates():
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_incremental_jobs():
-    count = await job_sync_service.run_incremental_sync()
+    count = await run_manual_workflow(job_sync_service.run_incremental_sync)
     return SyncResult(entity="job", mode="incremental", synced_count=count)
 
 
@@ -80,8 +84,12 @@ async def sync_incremental_jobs():
     description="Backend/system operation. Requires a key with scope 'read_write'.",
 )
 async def sync_incremental_all():
-    candidate_count = await candidate_sync_service.run_incremental_sync()
-    job_count = await job_sync_service.run_incremental_sync()
+    async def sync_all():
+        candidate_count = await candidate_sync_service.run_incremental_sync()
+        job_count = await job_sync_service.run_incremental_sync()
+        return candidate_count, job_count
+
+    candidate_count, job_count = await run_manual_workflow(sync_all)
     return [
         SyncResult(entity="candidate", mode="incremental", synced_count=candidate_count),
         SyncResult(entity="job", mode="incremental", synced_count=job_count),

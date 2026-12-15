@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,8 +10,18 @@ from app.database.models import CandidateRaw, JobRaw
 from app.services.resume_processing_service import ResumeProcessingService
 from app.services.job_processing_service import JobProcessingService
 from app.services.job_eligibility import is_job_posted
+from app.services.processing_claim_service import (
+    claim_pending_jobs,
+    claim_pending_resumes,
+    claim_job,
+    refresh_job_claims,
+    refresh_resume_claims,
+    release_job_claim,
+    release_resume_claim,
+)
 
 FETCH_CONCURRENCY = 5  # concurrent S3 downloads/extractions — I/O-bound, no Groq involved
+CLAIM_BATCH_SIZE = 50
 
 
 class BatchProcessingService:
@@ -20,43 +31,62 @@ class BatchProcessingService:
         self.job_service = JobProcessingService(db)
 
     async def process_all_resumes(self) -> dict:
-        # (unchanged — existing simple sequential version, kept as-is for compatibility)
-        result = await self.db.execute(
-            select(CandidateRaw.candidate_id).where(
-                CandidateRaw.resume_processed.is_(False),
-                CandidateRaw.resume_file_url.is_not(None),
-            )
-        )
-        candidate_ids = [row[0] for row in result.all()]
-
-        logger.info(f"[batch] resume backfill starting — {len(candidate_ids)} pending")
-
+        logger.info("[batch] resume backfill starting")
         succeeded, failed, skipped = [], [], []
+        total_pending = 0
+        after_id = None
 
-        for idx, candidate_id in enumerate(candidate_ids, start=1):
-            try:
-                outcome = await self.resume_service.process_candidate(candidate_id)
-                status = outcome.get("status")
+        while True:
+            owner_id = uuid.uuid4().hex
+            candidate_ids = await claim_pending_resumes(
+                self.db,
+                owner_id,
+                limit=CLAIM_BATCH_SIZE,
+                after_id=after_id,
+            )
+            if not candidate_ids:
+                break
 
-                if status in ("structured", "parsed_only"):
-                    succeeded.append(candidate_id)
-                elif status in ("unchanged", "no_resume"):
-                    skipped.append(candidate_id)
-                else:
-                    failed.append({"candidate_id": candidate_id, "reason": status})
+            total_pending += len(candidate_ids)
+            after_id = max(candidate_ids)
+            logger.info(f"[batch] claimed {len(candidate_ids)} pending resumes")
 
-                logger.info(f"[batch] resume {idx}/{len(candidate_ids)} candidate={candidate_id} status={status}")
+            for idx, candidate_id in enumerate(candidate_ids, start=1):
+                await refresh_resume_claims(
+                    self.db, candidate_ids[idx - 1 :], owner_id
+                )
+                try:
+                    outcome = await self.resume_service.process_candidate(
+                        candidate_id,
+                        claim_owner=owner_id,
+                    )
+                    status = outcome.get("status")
 
-            except Exception as e:
-                await self.db.rollback()
-                failed.append({"candidate_id": candidate_id, "reason": str(e)})
-                logger.error(f"[batch] resume candidate={candidate_id} crashed: {e}")
+                    if status == "structured":
+                        succeeded.append(candidate_id)
+                    elif status in ("unchanged", "no_resume"):
+                        skipped.append(candidate_id)
+                    else:
+                        failed.append({"candidate_id": candidate_id, "reason": status})
 
-            await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
+                    logger.info(
+                        f"[batch] candidate={candidate_id} status={status}"
+                    )
+
+                except Exception as e:
+                    await self.db.rollback()
+                    failed.append({"candidate_id": candidate_id, "reason": str(e)})
+                    logger.error(f"[batch] resume candidate={candidate_id} crashed: {e}")
+                finally:
+                    await release_resume_claim(self.db, candidate_id, owner_id)
+
+                await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
 
         summary = {
-            "total_pending": len(candidate_ids), "succeeded": len(succeeded),
+            "total_pending": total_pending, "succeeded": len(succeeded),
             "skipped": len(skipped), "failed": len(failed), "failed_details": failed,
+            "failed_ids": [item["candidate_id"] for item in failed],
+            "status": "partial" if failed else "completed",
         }
         logger.info(f"[batch] resume backfill complete — {summary}")
         return summary
@@ -68,118 +98,186 @@ class BatchProcessingService:
         Phase 2 — Groq structuring + embedding, SEQUENTIALLY with rate-limit delay (unchanged pacing).
         This speeds up large backfills without increasing Groq call rate at all.
         """
-        result = await self.db.execute(
-            select(CandidateRaw).where(
-                CandidateRaw.resume_processed.is_(False),
-                CandidateRaw.resume_file_url.is_not(None),
-            )
+        logger.info(
+            f"[batch-parallel] resume backfill starting — "
+            f"fetch_concurrency={FETCH_CONCURRENCY}"
         )
-        candidates = result.scalars().all()
-
-        if not candidates:
-            return {"total_pending": 0, "succeeded": 0, "skipped": 0, "failed": 0, "failed_details": []}
-
-        logger.info(f"[batch-parallel] resume backfill starting — {len(candidates)} pending, fetch_concurrency={FETCH_CONCURRENCY}")
-
-        semaphore = asyncio.Semaphore(FETCH_CONCURRENCY)
-
-        async def fetch_one(candidate):
-            async with semaphore:
-                try:
-                    fetched = await asyncio.to_thread(
-                        self.resume_service.fetch_and_clean_sync,
-                        candidate.resume_file_url,
-                        candidate.resume_file_name,
-                    )
-                    return {"candidate": candidate, "fetched": fetched, "error": None}
-                except Exception as e:
-                    return {"candidate": candidate, "fetched": None, "error": str(e)}
-
-        # Phase 1: concurrent fetch/extract/clean — the actual speedup
-        fetch_results = await asyncio.gather(*[fetch_one(c) for c in candidates])
-        logger.info(f"[batch-parallel] phase 1 (fetch) complete — {len(fetch_results)} attempted")
-
-        # Phase 2: sequential Groq structuring — unchanged rate-limit-safe pacing
         succeeded, failed, skipped = [], [], []
+        total_pending = 0
+        after_id = None
 
-        for idx, item in enumerate(fetch_results, start=1):
-            candidate = item["candidate"]
-            candidate_id = candidate.candidate_id
+        while True:
+            owner_id = uuid.uuid4().hex
+            candidate_ids = await claim_pending_resumes(
+                self.db,
+                owner_id,
+                limit=FETCH_CONCURRENCY,
+                after_id=after_id,
+            )
+            if not candidate_ids:
+                break
 
-            if item["error"]:
-                failed.append({"candidate_id": candidate_id, "reason": item["error"]})
-                logger.error(f"[batch-parallel] candidate={candidate_id} fetch failed: {item['error']}")
-                await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
-                continue
-
-            try:
-                fetched = item["fetched"]
-                outcome = await self.resume_service.structure_and_store(
-                    candidate_id, fetched["raw_text"], fetched["cleaned_text"], fetched["content_hash"]
+            total_pending += len(candidate_ids)
+            after_id = max(candidate_ids)
+            result = await self.db.execute(
+                select(CandidateRaw).where(
+                    CandidateRaw.candidate_id.in_(candidate_ids)
                 )
-                status = outcome.get("status")
+            )
+            candidates_by_id = {
+                candidate.candidate_id: candidate
+                for candidate in result.scalars().all()
+            }
+            candidates = [
+                candidates_by_id[candidate_id]
+                for candidate_id in candidate_ids
+                if candidate_id in candidates_by_id
+            ]
 
-                if status in ("structured", "parsed_only"):
-                    succeeded.append(candidate_id)
-                elif status == "unchanged":
-                    skipped.append(candidate_id)
-                else:
-                    failed.append({"candidate_id": candidate_id, "reason": status})
+            semaphore = asyncio.Semaphore(FETCH_CONCURRENCY)
 
-                logger.info(f"[batch-parallel] structure {idx}/{len(fetch_results)} candidate={candidate_id} status={status}")
+            async def fetch_one(candidate):
+                async with semaphore:
+                    try:
+                        fetched = await asyncio.to_thread(
+                            self.resume_service.fetch_and_clean_sync,
+                            candidate.resume_file_url,
+                            candidate.resume_file_name,
+                        )
+                        return {
+                            "candidate_id": candidate.candidate_id,
+                            "fetched": fetched,
+                            "error": None,
+                        }
+                    except Exception as e:
+                        return {
+                            "candidate_id": candidate.candidate_id,
+                            "fetched": None,
+                            "error": str(e),
+                        }
 
-            except Exception as e:
-                await self.db.rollback()
-                failed.append({"candidate_id": candidate_id, "reason": str(e)})
-                logger.error(f"[batch-parallel] candidate={candidate_id} structuring crashed: {e}")
+            fetch_results = await asyncio.gather(
+                *[fetch_one(candidate) for candidate in candidates]
+            )
+            logger.info(
+                f"[batch-parallel] fetch phase complete — "
+                f"{len(fetch_results)} attempted"
+            )
 
-            await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
+            for item in fetch_results:
+                candidate_id = item["candidate_id"]
+                await refresh_resume_claims(self.db, candidate_ids, owner_id)
+
+                try:
+                    if item["error"]:
+                        failed.append(
+                            {"candidate_id": candidate_id, "reason": item["error"]}
+                        )
+                        logger.error(
+                            f"[batch-parallel] candidate={candidate_id} "
+                            f"fetch failed: {item['error']}"
+                        )
+                    else:
+                        fetched = item["fetched"]
+                        outcome = await self.resume_service.structure_and_store(
+                            candidate_id,
+                            fetched["raw_text"],
+                            fetched["cleaned_text"],
+                            fetched["content_hash"],
+                            claim_owner=owner_id,
+                        )
+                        status = outcome.get("status")
+
+                        if status == "structured":
+                            succeeded.append(candidate_id)
+                        elif status == "unchanged":
+                            skipped.append(candidate_id)
+                        else:
+                            failed.append(
+                                {"candidate_id": candidate_id, "reason": status}
+                            )
+
+                        logger.info(
+                            f"[batch-parallel] candidate={candidate_id} status={status}"
+                        )
+                except Exception as e:
+                    await self.db.rollback()
+                    failed.append({"candidate_id": candidate_id, "reason": str(e)})
+                    logger.error(
+                        f"[batch-parallel] candidate={candidate_id} "
+                        f"structuring crashed: {e}"
+                    )
+                finally:
+                    await release_resume_claim(self.db, candidate_id, owner_id)
+
+                await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
+
+            for candidate_id in set(candidate_ids) - set(candidates_by_id):
+                await release_resume_claim(self.db, candidate_id, owner_id)
 
         summary = {
-            "total_pending": len(candidates), "succeeded": len(succeeded),
+            "total_pending": total_pending, "succeeded": len(succeeded),
             "skipped": len(skipped), "failed": len(failed), "failed_details": failed,
+            "failed_ids": [item["candidate_id"] for item in failed],
+            "status": "partial" if failed else "completed",
         }
         logger.info(f"[batch-parallel] resume backfill complete — {summary}")
         return summary
 
     # Job descriptions are already in PostgreSQL, so parallel fetching would not help.
     async def process_all_jobs(self) -> dict:
-        result = await self.db.execute(
-            select(JobRaw.job_id).where(
-                JobRaw.jd_processed.is_(False),
-                JobRaw.job_description.is_not(None),
-                JobRaw.jobs_posted_status == "POSTED",
-            )
-        )
-        job_ids = [row[0] for row in result.all()]
-
-        logger.info(f"[batch] job backfill starting — {len(job_ids)} pending")
+        logger.info("[batch] job backfill starting")
         succeeded, failed, skipped = [], [], []
+        total_pending = 0
+        after_id = None
 
-        for idx, job_id in enumerate(job_ids, start=1):
-            try:
-                outcome = await self.job_service.process_job(job_id)
-                status = outcome.get("status")
+        while True:
+            owner_id = uuid.uuid4().hex
+            job_ids = await claim_pending_jobs(
+                self.db,
+                owner_id,
+                limit=CLAIM_BATCH_SIZE,
+                after_id=after_id,
+            )
+            if not job_ids:
+                break
 
-                if status in ("structured", "parsed_only"):
-                    succeeded.append(job_id)
-                elif status in ("unchanged", "no_description", "job_not_eligible"):
-                    skipped.append(job_id)
-                else:
-                    failed.append({"job_id": job_id, "reason": status})
+            total_pending += len(job_ids)
+            after_id = max(job_ids)
+            logger.info(f"[batch] claimed {len(job_ids)} pending jobs")
 
-                logger.info(f"[batch] job {idx}/{len(job_ids)} job={job_id} status={status}")
+            for idx, job_id in enumerate(job_ids, start=1):
+                await refresh_job_claims(self.db, job_ids[idx - 1 :], owner_id)
+                try:
+                    outcome = await self.job_service.process_job(
+                        job_id,
+                        claim_owner=owner_id,
+                    )
+                    status = outcome.get("status")
 
-            except Exception as e:
-                await self.db.rollback()
-                failed.append({"job_id": job_id, "reason": str(e)})
-                logger.error(f"[batch] job={job_id} crashed: {e}")
+                    if status == "structured":
+                        succeeded.append(job_id)
+                    elif status in ("unchanged", "no_description", "job_not_eligible"):
+                        skipped.append(job_id)
+                    else:
+                        failed.append({"job_id": job_id, "reason": status})
 
-            await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
+                    logger.info(f"[batch] job={job_id} status={status}")
+
+                except Exception as e:
+                    await self.db.rollback()
+                    failed.append({"job_id": job_id, "reason": str(e)})
+                    logger.error(f"[batch] job={job_id} crashed: {e}")
+                finally:
+                    await release_job_claim(self.db, job_id, owner_id)
+
+                await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
 
         summary = {
-            "total_pending": len(job_ids), "succeeded": len(succeeded),
+            "total_pending": total_pending, "succeeded": len(succeeded),
             "skipped": len(skipped), "failed": len(failed), "failed_details": failed,
+            "failed_ids": [item["job_id"] for item in failed],
+            "status": "partial" if failed else "completed",
         }
         logger.info(f"[batch] job backfill complete — {summary}")
         return summary
@@ -207,9 +305,20 @@ class BatchProcessingService:
         logger.info(f"[retry] job structuring retry starting — {len(pending)} pending")
 
         succeeded, failed = 0, 0
+        failed_ids = []
 
         for row in pending:
+            owner_id = uuid.uuid4().hex
+            if not await claim_job(
+                self.db,
+                row.job_id,
+                owner_id,
+                pending_only=True,
+            ):
+                continue
+
             try:
+                await refresh_job_claims(self.db, [row.job_id], owner_id)
                 job = await self.db.get(JobRaw, row.job_id)
                 if job is None:
                     continue
@@ -229,23 +338,42 @@ class BatchProcessingService:
                     )
                     continue
 
+                if await refresh_job_claims(self.db, [row.job_id], owner_id) == 0:
+                    logger.warning(
+                        f"[retry] job={row.job_id} processing claim was lost"
+                    )
+                    continue
+
                 row.structured_json = _json.dumps(structured)
                 row.embedding = embedding_vector
                 row.parse_status = "STRUCTURED"
                 row.parse_error = None
                 await self.db.commit()
 
-                await self.job_service._mark_job_processed(row.job_id, True)
+                await self.job_service._mark_job_processed(
+                    row.job_id,
+                    True,
+                    claim_owner=owner_id,
+                )
                 succeeded += 1
                 logger.info(f"[retry] job={row.job_id} structured successfully")
 
             except Exception as e:
                 await self.db.rollback()
                 failed += 1
+                failed_ids.append(row.job_id)
                 logger.error(f"[retry] job={row.job_id} still failing: {e}")
+            finally:
+                await release_job_claim(self.db, row.job_id, owner_id)
 
             await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
 
-        summary = {"total_pending": len(pending), "succeeded": succeeded, "failed": failed}
+        summary = {
+            "total_pending": len(pending),
+            "succeeded": succeeded,
+            "failed": failed,
+            "failed_ids": failed_ids,
+            "status": "partial" if failed else "completed",
+        }
         logger.info(f"[retry] job structuring retry complete — {summary}")
         return summary

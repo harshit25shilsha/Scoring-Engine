@@ -22,7 +22,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        shutdown_scheduler()
+        await shutdown_scheduler()
 
 
 app = FastAPI(

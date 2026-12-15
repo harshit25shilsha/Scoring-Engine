@@ -78,6 +78,7 @@ SEMANTIC_REVIEW_MIN_RULE_SCORE=60
 
 AUTO_PROCESSING_INTERVAL_MINUTES=10
 AUTO_SCORING_INTERVAL_MINUTES=10
+PROCESSING_CLAIM_TIMEOUT_MINUTES=30
 MAX_JOBS_PER_SCORING_CYCLE=5
 
 REDIS_URL=redis://localhost:6379/0
@@ -154,7 +155,7 @@ Tests are grouped in `tests/` and cover API-key management, service integrity, s
 | `app/main.py` | FastAPI app, router registration, route-group auth dependencies, scheduler lifecycle, health endpoint. |
 | `app/api/` | HTTP endpoints and request/response wiring. |
 | `app/config/` | Pydantic settings and Loguru logging. |
-| `app/core/` | API-key lifecycle/auth, Redis clients, rate limiting, caching, rescore locks, token accounting. |
+| `app/core/` | API-key lifecycle/auth, Redis clients, rate limiting, workflow locking, caching, token accounting. |
 | `app/database/` | Async MySQL/PostgreSQL engines, session dependencies, and ORM models. |
 | `app/repositories/` | Source MySQL queries and target PostgreSQL reads/upserts. |
 | `app/sync/` | Candidate and job synchronization workflows. |
@@ -173,6 +174,7 @@ Tests are grouped in `tests/` and cover API-key management, service integrity, s
 - Redis rate limiting intentionally allows requests if its rate-limit check errors; this keeps authentication available but means the limit is not enforced during that outage. Redis locks and cache/token behavior have separate failure handling; details are in [architecture.md](./architecture.md).
 - Resume files are downloaded and parsed in the API/scheduler process. Only PDF and DOCX are accepted.
 - Groq calls are external and can be rate-limited; batch flows insert `GROQ_BATCH_DELAY_SECONDS` pauses.
-- The scheduled jobs run in every application process. APScheduler's `max_instances=1` prevents overlap within one process, not across multiple replicas.
+- A coordinated scheduler workflow runs sync, processing, and scoring in dependency order. A renewable Redis lock prevents another replica or manual sync/process/score endpoint from running the same workflow concurrently; Redis must be available for these operations.
+- Scheduler outcomes are persisted in `workflow_execution_logs`; the FastAPI lifespan drains the active scheduled workflow before shutdown. Apply `alembic upgrade head` when deploying schema changes.
 - A manually stored `override_score` does not replace `overall_score` or the column used to sort ranked candidates in the current implementation.
 - Review [auth.md](./auth.md) for current scope behavior, including the score-override endpoint's additional scope check.

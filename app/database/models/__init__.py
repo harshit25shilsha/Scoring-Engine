@@ -6,8 +6,9 @@ from .job_processed import JobProcessed
 from .job_status_retention import JobStatusRetention
 from .candidate_job_score import CandidateJobScore
 from .api_key import ApiKey
+from .workflow_execution_log import WorkflowExecutionLog
 __all__ = [
     "CandidateRaw", "JobRaw", "SyncMetadata",
     "ResumeProcessed", "JobProcessed", "JobStatusRetention", "CandidateJobScore",
-    "ApiKey",
+    "ApiKey", "WorkflowExecutionLog",
 ]

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.workflow_execution import run_manual_workflow
 from app.database.session import get_postgres_session
 from app.services.batch_processing_service import BatchProcessingService
 from app.services.job_processing_service import JobProcessingService
@@ -13,7 +14,7 @@ async def process_job_batch(
     db: AsyncSession = Depends(get_postgres_session),
 ):
     service = BatchProcessingService(db)
-    return await service.process_all_jobs()
+    return await run_manual_workflow(service.process_all_jobs)
 
 
 @router.post("/retry-failed")
@@ -21,7 +22,7 @@ async def retry_failed_jobs(
     db: AsyncSession = Depends(get_postgres_session),
 ):
     service = BatchProcessingService(db)
-    return await service.retry_failed_job_structuring()
+    return await run_manual_workflow(service.retry_failed_job_structuring)
 
 
 
@@ -31,4 +32,4 @@ async def process_job(
     db: AsyncSession = Depends(get_postgres_session),
 ):
     service = JobProcessingService(db)
-    return await service.process_job(job_id)
+    return await run_manual_workflow(lambda: service.process_job(job_id))

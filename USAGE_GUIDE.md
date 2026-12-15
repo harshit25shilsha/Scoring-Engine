@@ -282,7 +282,7 @@ Invoke-RestMethod `
   -Headers $headers
 ```
 
-This endpoint requires enough remaining Groq budget and acquires a per-job Redis lock. Insufficient budget or an existing lock returns HTTP 429. It is often the simplest way to rescore one job after processing its new/changed data.
+This endpoint requires enough remaining Groq budget and acquires the shared workflow Redis lock. Insufficient budget returns HTTP 429; a running workflow returns HTTP 409, and unavailable lock coordination returns HTTP 503. It is often the simplest way to rescore one job after processing its new/changed data.
 
 ### 5. Read ranked candidates
 
@@ -330,17 +330,33 @@ Each endpoint selects structured rows missing embeddings, processes batches of 3
 
 ## What runs automatically
 
-Starting the API also starts three APScheduler interval jobs:
+Starting the API also starts one coordinated APScheduler dispatcher:
 
-| Job | Setting | Work |
+| Stage | Setting | Work |
 |---|---|---|
 | Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Sync candidates, then jobs. |
-| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Process pending resumes, then pending jobs. |
-| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Score posted jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
+| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sync first, then process pending resumes and jobs. |
+| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Sync and process first, then score posted jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
 
-The processing schedule runs only pending records based on raw processing flags. The scoring schedule considers jobs marked `jd_processed=true`, with `jobs_posted_status = 'POSTED'`, and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
+The processing schedule runs pending records and retries `PARSED_ONLY`/`FAILED` extraction records. The scoring schedule considers jobs marked `jd_processed=true`, with `jobs_posted_status = 'POSTED'`, and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
 
-These are interval jobs, not a guaranteed startup pipeline. Run initial sync and first processing manually when bringing up a new database. Each scheduler job prevents overlap within the current process, but multiple application replicas have independent schedulers and may repeat work. Scheduler activity is logged with `[scheduler]` prefixes.
+The dispatcher checks once per minute and runs due stages in sync → processing → scoring order. A due downstream stage runs its prerequisites first, so sync or processing can run earlier than its own interval. Stage timestamps are shared in Redis, retained across application restarts, and updated after each stage attempt. If processing reports failed items, due scoring is deferred and retried at its next interval after the prerequisite processing pass. Run initial sync and first processing manually when bringing up a new database.
+
+Scheduled work and manual sync, processing, and scoring endpoints share a renewable Redis execution lock across application replicas. If another workflow holds the lock, manual requests receive HTTP 409; if Redis is unavailable or lock ownership is lost, requests fail with HTTP 503 rather than proceeding without coordination. Scheduler activity is logged with `[scheduler]` prefixes. Due workflow runs are also recorded in PostgreSQL with start/end times, status (`success`, `partial`, `failed`, or `skipped`), stage summaries, and failure details. Idle dispatcher ticks are not stored; lock-contention skips are stored. A monitoring-write failure is logged and does not prevent workflow execution.
+
+Inspect recent scheduler executions with:
+
+```sql
+SELECT id, trigger_source, started_at, completed_at, status, details, error
+FROM workflow_execution_logs
+ORDER BY started_at DESC
+LIMIT 50;
+
+SELECT id, started_at, details, error
+FROM workflow_execution_logs
+WHERE status = 'running'
+ORDER BY started_at;
+```
 
 Posting status is synchronized during each initial or incremental job sync. Since reconciliation runs on the sync schedule, a MySQL status change may remain reflected in PostgreSQL until the next successful sync; the 24-hour cleanup runs as part of that job sync.
 
@@ -349,7 +365,8 @@ Posting status is synchronized during each initial or incremental job sync. Sinc
 There are no HTTP endpoints for full structured extraction records or processing flags. Use PostgreSQL read queries or your database administration tool. Example read-only checks:
 
 ```sql
-SELECT candidate_id, resume_processed, resume_file_name, resume_file_url
+SELECT candidate_id, resume_processed, resume_file_name, resume_file_url,
+       resume_processing_owner, resume_processing_claimed_at
 FROM candidate_raw
 WHERE candidate_id = 123;
 
@@ -357,7 +374,8 @@ SELECT candidate_id, parse_status, parse_error, processed_at
 FROM resume_processed
 WHERE candidate_id = 123;
 
-SELECT job_id, jd_processed, job_title
+SELECT job_id, jd_processed, job_title,
+       jd_processing_owner, jd_processing_claimed_at
 FROM jobs_raw
 WHERE job_id = 456;
 
@@ -379,21 +397,24 @@ Common symptoms:
 | Protected call returns 401/403 | Send `X-API-Key`; check that key is active and its scope matches the route in [auth.md](./auth.md). |
 | Resume returns `no_resume` | Check candidate row has both a URL and filename after sync. |
 | Resume returns `unsupported_format` | The filename extension must be `.pdf` or `.docx`. |
-| Resume/job is `PARSED_ONLY` | Text was stored but structured extraction failed. Inspect `parse_error`, Groq credentials/model, connectivity, and provider limits; retry jobs with `/process-job/retry-failed`. |
+| Resume/job is `PARSED_ONLY` | Text was stored but structured extraction failed. Inspect `parse_error`, Groq credentials/model, connectivity, and provider limits. These records remain pending for scheduled/manual retry; jobs can also be retried with `/process-job/retry-failed`. |
 | Embedding is missing although extraction succeeded | Check `EMBEDDING_MODEL_NAME`, model availability, and configured dimensions; run the appropriate embedding backfill after correcting configuration. |
 | Ranked response is empty | Confirm job and resumes are structured, run all three scoring stages or `/jobs/{job_id}/rescore`, then check for `overall_score IS NOT NULL`. |
-| Rescore returns 429 | Check the Groq daily budget and whether a recent rescore lock is active. |
+| Rescore returns 429 | Check the Groq daily budget. A concurrent sync/process/score workflow returns 409. |
 | Redis rate limit isn't applied | Rate-limit checks fail open when Redis is unavailable; check Redis connectivity and service logs. |
 | Changed source data has old extraction | Sync does not reset processing flags; invoke the single-record processing endpoint explicitly. |
 
 ## Operational cautions
 
 - Groq and embeddings can add latency and cost. Batch workflows deliberately serialize Groq calls and pause between records.
+- Batch and single-record processing use PostgreSQL claims; abandoned claims become recoverable after `PROCESSING_CLAIM_TIMEOUT_MINUTES` (default 30). Keep this timeout longer than the longest expected single-record attempt, and apply `alembic upgrade head` before deploying the claim fields.
 - `POST /process-resume/batch-parallel` parallelizes only resume fetch/extract work; it does not parallelize Groq calls.
 - Redis rate limiting is fail-open. Token-budget accounting is also best-effort; do not treat it as a hard provider quota.
 - The manual score override currently stores audit metadata but does not change `overall_score`; its route also has an incompatible pair of scopes. See [auth.md](./auth.md).
-- APScheduler is process-local. Run one app process for automated jobs unless duplicate scheduled executions across replicas are intentionally managed.
-- Stop the API with Ctrl+C; the FastAPI lifespan shuts down its scheduler.
+- APScheduler is process-local, but its workflow execution is coordinated across replicas through Redis. Redis must be available for background and manual sync, processing, and scoring.
+- On shutdown, the FastAPI lifespan pauses new scheduler ticks and waits for the active coordinated workflow to finish before stopping APScheduler. This can delay shutdown while a long batch is active.
+- Apply `alembic upgrade head` to create the `workflow_execution_logs` table before deploying this monitoring change.
+- Execution history is not automatically pruned; apply the deployment's normal database retention policy to `workflow_execution_logs`.
 
 ## Tests
 

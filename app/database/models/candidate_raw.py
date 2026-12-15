@@ -57,6 +57,12 @@ class CandidateRaw(Base, TimestampMixin):
         default=False,
     )
 
+    resume_processing_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    resume_processing_claimed_at: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     last_synced_at: Mapped[DateTime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

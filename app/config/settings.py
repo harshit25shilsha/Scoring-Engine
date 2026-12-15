@@ -34,6 +34,7 @@ class Settings(BaseSettings):
 
     # Scheduler
     SYNC_INTERVAL_MINUTES: int = 2
+    PROCESSING_CLAIM_TIMEOUT_MINUTES: int = Field(default=30, gt=0)
 
     # AWS
     AWS_ACCESS_KEY: str = ""

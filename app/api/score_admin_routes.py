@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.workflow_execution import run_manual_workflow
 from app.database.session import get_postgres_session
 from app.database.models import ApiKey
 from app.core.auth import require_admin_scope
-from app.core.rate_limit import try_acquire_rescore_lock, release_rescore_lock
 from app.core.token_budget import has_sufficient_budget, get_remaining_budget
 from app.services.rule_scoring_service import RuleScoringService
 from app.services.semantic_scoring_service import SemanticScoringService
@@ -28,14 +28,7 @@ async def rescore_job_now(
             detail=f"Insufficient Groq token budget remaining today ({remaining} tokens). Try again tomorrow.",
         )
 
-    acquired = await try_acquire_rescore_lock(job_id)
-    if not acquired:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Job {job_id} was rescored recently. Please wait before retrying.",
-        )
-
-    try:
+    async def rescore():
         rule_service = RuleScoringService(db)
         semantic_service = SemanticScoringService(db)
         final_service = FinalScoringService(db)
@@ -51,8 +44,8 @@ async def rescore_job_now(
             "semantic": semantic_result,
             "final": final_result,
         }
-    finally:
-        await release_rescore_lock(job_id)
+
+    return await run_manual_workflow(rescore)
 
 
 @router.patch("/candidate/{candidate_id}/scores/{job_id}")

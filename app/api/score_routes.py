@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.workflow_execution import run_manual_workflow
 from app.database.session import get_postgres_session
 from app.services.rule_scoring_service import RuleScoringService
 from app.services.semantic_scoring_service import SemanticScoringService
 from app.services.final_scoring_service import FinalScoringService
 
-from app.core.rate_limit import try_acquire_rescore_lock, release_rescore_lock
 from app.core.token_budget import get_remaining_budget,get_used_today,DAILY_TOKEN_LIMIT
 
 router = APIRouter(tags=["scoring"])
@@ -23,7 +23,9 @@ async def generate_score(
     db: AsyncSession = Depends(get_postgres_session),
 ):
     service = RuleScoringService(db)
-    return await service.score_job_against_all_candidates(job_id)
+    return await run_manual_workflow(
+        lambda: service.score_job_against_all_candidates(job_id)
+    )
 
 
 
@@ -38,7 +40,9 @@ async def generate_semantic_score(
 ):
     service = SemanticScoringService(db)
     
-    return await service.generate_semantic_scores_for_job(job_id)
+    return await run_manual_workflow(
+        lambda: service.generate_semantic_scores_for_job(job_id)
+    )
 
 @router.post(
     "/finalize-score/{job_id}",
@@ -50,7 +54,7 @@ async def finalize_score(
     db: AsyncSession = Depends(get_postgres_session),
 ):
     service = FinalScoringService(db)
-    return await service.finalize_scores_for_job(job_id)
+    return await run_manual_workflow(lambda: service.finalize_scores_for_job(job_id))
 
 
 

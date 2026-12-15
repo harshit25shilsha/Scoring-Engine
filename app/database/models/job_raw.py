@@ -39,6 +39,12 @@ class JobRaw(Base, TimestampMixin):
 
     jd_processed: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    jd_processing_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    jd_processing_claimed_at: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     last_synced_at: Mapped[DateTime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

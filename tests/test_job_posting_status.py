@@ -255,6 +255,13 @@ async def test_automatic_selector_only_includes_posted_jobs_not_job_status():
                 )
             """))
             await connection.execute(text("""
+                CREATE TABLE candidate_raw (
+                    candidate_id INTEGER PRIMARY KEY,
+                    active_status BOOLEAN,
+                    is_rejected BOOLEAN
+                )
+            """))
+            await connection.execute(text("""
                 CREATE TABLE resume_processed (
                     candidate_id INTEGER,
                     structured_json TEXT
@@ -268,6 +275,9 @@ async def test_automatic_selector_only_includes_posted_jobs_not_job_status():
             """))
             await connection.execute(text("""
                 INSERT INTO resume_processed VALUES (9001, '{}')
+            """))
+            await connection.execute(text("""
+                INSERT INTO candidate_raw VALUES (9001, 1, 0)
             """))
 
         async with async_sessionmaker(engine)() as db:
@@ -465,6 +475,7 @@ async def test_finalization_rolls_back_if_job_expires_before_commit(monkeypatch)
         semantic_score=90,
         overall_score=None,
         generated_at=None,
+        override_score=None,
     )
     result = SimpleNamespace(
         scalars=lambda: SimpleNamespace(all=lambda: [score])

@@ -7,11 +7,6 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
 from app.config.logging import logger
-from app.core.execution_lock import (
-    ExecutionLockBusy,
-    ExecutionLockUnavailable,
-    run_with_execution_lock,
-)
 from app.core.redis_client import redis_client
 from app.database.postgres import PostgresSessionLocal
 from app.services.auto_scoring_service import AutoScoringService
@@ -21,6 +16,7 @@ from app.services.workflow_execution_log_service import (
     start_scheduler_execution,
     update_scheduler_execution,
 )
+from app.services.workflow_run_service import enqueue_workflow_run
 from app.sync import CandidateSyncService, JobSyncService
 
 scheduler = AsyncIOScheduler()
@@ -62,6 +58,15 @@ async def _redis_time() -> float:
     return seconds + microseconds / 1_000_000
 
 
+async def _has_due_stages() -> bool:
+    now = await _redis_time()
+    for stage, interval_minutes in _STAGE_INTERVALS.items():
+        completed_at = await _get_stage_completion(stage, now)
+        if now - completed_at >= interval_minutes * 60:
+            return True
+    return False
+
+
 def _execution_details(
     due_stages: list[str],
     stages: dict[str, dict[str, Any]],
@@ -83,7 +88,7 @@ def _processing_summary(summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _run_pipeline_tick() -> None:
+async def _run_pipeline_tick() -> dict[str, Any]:
     started_at = datetime.now(timezone.utc)
     execution_id = None
     active_stage = None
@@ -124,7 +129,7 @@ async def _run_pipeline_tick() -> None:
         }
         due_stages = [stage for stage, is_due in due.items() if is_due]
         if not due_stages:
-            return
+            return {"status": "not_due", "stages": {}}
 
         processing_due = due["processing"]
         scoring_due = due["scoring"]
@@ -235,6 +240,7 @@ async def _run_pipeline_tick() -> None:
             else "success"
         )
         await save_progress(status=overall_status)
+        return {"status": overall_status, "stages": stages}
     except asyncio.CancelledError:
         if active_stage:
             stages[active_stage] = {
@@ -274,27 +280,17 @@ async def run_scheduled_pipeline():
     current_task = asyncio.current_task()
     if current_task is not None:
         _active_pipeline_tasks.add(current_task)
-    started_at = datetime.now(timezone.utc)
     try:
-        await run_with_execution_lock(_run_pipeline_tick)
-    except ExecutionLockBusy as exc:
-        logger.info("[scheduler] workflow skipped; another process holds the execution lock")
-        await record_scheduler_execution(
-            status="skipped",
-            started_at=started_at,
-            details={"reason": "execution_lock_busy"},
-            error=str(exc),
+        if not await _has_due_stages():
+            return
+        run = await enqueue_workflow_run(
+            "scheduled_pipeline",
+            {},
+            trigger_source="scheduler",
         )
-    except ExecutionLockUnavailable as exc:
-        logger.exception("[scheduler] workflow failed; execution lock unavailable")
-        await record_scheduler_execution(
-            status="failed",
-            started_at=started_at,
-            details={"reason": "execution_lock_unavailable"},
-            error=str(exc),
-        )
+        logger.info(f"[scheduler] pipeline queued | run_id={run.id}")
     except Exception:
-        logger.exception("[scheduler] coordinated workflow failed")
+        logger.exception("[scheduler] failed to enqueue due workflow")
     finally:
         if current_task is not None:
             _active_pipeline_tasks.discard(current_task)

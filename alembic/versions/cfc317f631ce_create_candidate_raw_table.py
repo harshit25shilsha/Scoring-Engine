@@ -47,19 +47,18 @@ def upgrade() -> None:
     sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
     sa.PrimaryKeyConstraint('candidate_id')
     )
-    op.drop_index(op.f('ix_processed_tracker_candidate_id'), table_name='processed_tracker')
-    op.drop_index(op.f('ix_processed_tracker_job_id'), table_name='processed_tracker')
-    op.drop_table('processed_tracker')
-    op.drop_table('candidate_resume_cache')
-    op.drop_index(op.f('ix_job_recommendations_job_id'), table_name='job_recommendations')
-    op.drop_table('job_recommendations')
-    op.drop_table('job_description_cache')
-    op.drop_table('sync_cursor')
-    op.drop_table('scoring_logs')
-    op.drop_index(op.f('ix_candidate_scores_candidate_id'), table_name='candidate_scores')
-    op.drop_index(op.f('ix_candidate_scores_final_score'), table_name='candidate_scores')
-    op.drop_index(op.f('ix_candidate_scores_job_id'), table_name='candidate_scores')
-    op.drop_table('candidate_scores')
+    existing_tables = set(sa.inspect(op.get_bind()).get_table_names())
+    for table_name in (
+        'processed_tracker',
+        'candidate_resume_cache',
+        'job_recommendations',
+        'job_description_cache',
+        'sync_cursor',
+        'scoring_logs',
+        'candidate_scores',
+    ):
+        if table_name in existing_tables:
+            op.drop_table(table_name)
     # ### end Alembic commands ###
 
 

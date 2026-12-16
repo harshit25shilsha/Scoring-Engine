@@ -10,6 +10,9 @@ Client / scheduler
         v
 FastAPI routes (app/main.py) -- API-key auth for protected router groups
         |
+        v
+PostgreSQL workflow_runs queue --> leased worker --> sync / processing / scoring services
+        |
         +--> Sync services --> MySQL source repositories
         |                     --> PostgreSQL candidate/job content upserts
         |                     --> full job posting-status snapshot + status-only updates
@@ -28,10 +31,11 @@ FastAPI routes (app/main.py) -- API-key auth for protected router groups
                 --> selected Groq semantic reviews / fallback values
                 --> overall score --> ranked API + Redis cache
 
-APScheduler starts one recurring dispatcher. Due work runs in dependency order:
-incremental synchronization, pending record processing, then automatic scoring.
-The dispatcher and manual sync/process/score routes share a renewable Redis lock
-across application processes.
+When enabled, APScheduler starts one recurring dispatcher and enqueues due work.
+Long-running manual endpoints also enqueue work and return a run ID. PostgreSQL persists queue
+state/results and workers recover expired leases. A renewable Redis lock prevents
+overlapping execution across application processes; lock contention requeues work
+instead of rejecting the HTTP request.
 ```
 
 ## Application startup
@@ -41,8 +45,8 @@ across application processes.
    - key administration uses `key_admin`;
    - read routes use `read` or `read_write`;
    - backend/system routes use `read_write`.
-3. During FastAPI lifespan startup, the app logs the configured name/environment and starts the APScheduler instance.
-4. On lifespan shutdown, it asks APScheduler to stop without waiting for in-flight work.
+3. During FastAPI lifespan startup, the app starts the in-process queue worker when `WORKFLOW_WORKER_ENABLED=true`. It starts APScheduler only when `WORKFLOW_SCHEDULER_ENABLED=true` (false by default).
+4. On lifespan shutdown, the app stops enabled background services; interrupted work is requeued or recovered through its lease.
 5. `GET /health` returns basic app status/name/environment and is not mounted under an API-key dependency.
 
 PostgreSQL and MySQL async engines/session factories are defined in `app/database/postgres.py` and `app/database/mysql.py`. FastAPI database dependencies yield and close a session per request. Scheduled services create PostgreSQL sessions directly with `PostgresSessionLocal`.
@@ -58,22 +62,26 @@ Candidate and job sync are separate services, both accessible as manual routes a
    - candidates: `active_status = 1`, excluding rejected rows (`is_rejected = 0 OR NULL`);
    - jobs: `job_status = 1` for the existing JD content synchronization.
 3. Selected columns are mapped to PostgreSQL `CandidateRaw` or `JobRaw`. PostgreSQL uses `INSERT ... ON CONFLICT` on the source entity ID. Existing raw fields are updated; new records are inserted.
-4. After the JD content upsert, job sync fetches every source `job_id` and `jobs_posted_status`, without filtering on `job_status`. PostgreSQL updates only `jobs_posted_status` for matching existing `jobs_raw` records, in batches. This status reconciliation does not insert missing jobs, alter JD content/processing metadata, or trigger extraction or embeddings.
-5. For each existing job whose status is not `POSTED`, `job_status_retention` records when that state was first observed. A `POSTED` status clears the timer. Changed jobs have their cached rankings invalidated.
-6. Job sync purges due records before updating `sync_metadata`. The sync result count continues to describe content rows passed to the upsert, not status-only updates or purges.
+4. Candidate sync fetches every source `candidate_id`, `active_status`, and `is_rejected`, without filtering on status or rejection. It updates both eligibility fields for matching existing `candidate_raw` rows and invalidates rankings for jobs scored against candidates whose eligibility changed. It does not insert missing candidates.
+5. After the JD content upsert, job sync fetches every source `job_id` and `jobs_posted_status`, without filtering on `job_status`. PostgreSQL updates only `jobs_posted_status` for matching existing `jobs_raw` records, in batches. This status reconciliation does not insert missing jobs or trigger JD extraction.
+6. For each existing job whose status is not `POSTED`, `job_status_retention` records when that state was first observed. A `POSTED` status clears the timer. Changed jobs have their cached rankings invalidated.
+7. Job sync purges due records before updating `sync_metadata`. The sync result count continues to describe content rows passed to the upsert, not status-only updates or purges.
 
 ### Incremental sync
 
 1. The sync service reads `sync_metadata.last_sync_time`; if no timestamp exists, it uses the Unix epoch.
 2. `to_mysql_naive()` interprets naive timestamps as UTC, converts to `MYSQL_TIMEZONE`, then strips timezone information for the source query.
 3. Content synchronization selects changed candidates using the existing active/rejection filters and changed jobs using `job_status = 1 AND updated_at > :since`.
-4. Content rows are upserted. After the JD content upsert, job sync again fetches a full, unfiltered job ID/status snapshot and updates only the posting-status field for matching PostgreSQL rows. A posting-status-only change therefore does not require the JD content query to return that job and does not trigger reprocessing.
-5. The retention cleanup runs after reconciliation. Once a job has remained in any status other than `POSTED` for 24 hours from its first successful observation, cleanup deletes its `jobs_raw` and `job_processed` rows (including the embedding) and invalidates cached rankings. If the job returns to `POSTED` before the deadline, its timer is canceled. `candidate_job_scores` are deliberately retained for history.
-6. The saved cursor is advanced only after the content sync, posting-status reconciliation, and due cleanup succeed. If snapshot retrieval or validation fails, the status update is not applied and the cursor is not advanced. Jobs absent from PostgreSQL are not created by status reconciliation; the existing content query remains responsible for inserting JD records.
+4. Candidate rows are upserted, then candidate sync fetches a full, unfiltered candidate ID/active/rejected snapshot and updates eligibility for existing local candidates. A status-only change is reconciled even if the candidate is excluded from content sync because they are inactive or rejected.
+5. Job content rows are upserted. Job sync then fetches a full, unfiltered job ID/status snapshot and updates only the posting-status field for matching PostgreSQL rows.
+6. The retention cleanup runs after job reconciliation. Once a job has remained in any status other than `POSTED` for 24 hours from its first successful observation, cleanup deletes its `jobs_raw` and `job_processed` rows (including the embedding) and invalidates cached rankings. If the job returns to `POSTED` before the deadline, its timer is canceled. `candidate_job_scores` are deliberately retained for history.
+7. Each entity's saved cursor is advanced only after its content sync and status reconciliation succeed; the job cursor additionally waits for due cleanup. If a snapshot retrieval or validation fails, its status update is not applied and its cursor is not advanced. Status reconciliation does not insert missing entities.
 
-The MySQL source schema is external to this repository. The expected table names and selected columns are explicit in `app/repositories/mysql/candidate_repository.py` and `job_repository.py`. PostgreSQL raw records retain sync and processing flags; the sync upsert does not reset those flags when a source row changes. Hash checks prevent unnecessary reprocessing when a process endpoint is run, but the automatic pending batches select rows whose processing flag is false. Processing batches claim records with a single `UPDATE ... RETURNING` statement whose selection uses `FOR UPDATE SKIP LOCKED`; each raw row records its claim owner and timestamp. Claims older than `PROCESSING_CLAIM_TIMEOUT_MINUTES` can be recovered by a later worker.
+The MySQL source schema is external to this repository. The expected table names and selected columns are explicit in `app/repositories/mysql/candidate_repository.py` and `job_repository.py`. When an updated source row is upserted, candidate/job processing flags are reset and all dependent scores are invalidated. The next processing/scoring pass rebuilds derived data; content hashes skip expensive extraction when the underlying file or description is unchanged. Processing batches claim records with a single `UPDATE ... RETURNING` statement whose selection uses `FOR UPDATE SKIP LOCKED`; each raw row records its claim owner and timestamp. Claims older than `PROCESSING_CLAIM_TIMEOUT_MINUTES` can be recovered by a later worker.
 
 `jobs_posted_status` is the single scoring-eligibility condition: only the exact value `POSTED` is eligible. The `job_status` filter above remains part of the existing JD content query; it is not an additional scoring condition. Posting-status reconciliation preserves historical rows and scores and does not change `jd_processed`, JD content, or embeddings.
+
+Candidate active and rejection flags are reconciled from the full MySQL snapshot during initial and incremental sync. Only active, non-rejected candidates are processed, scored, or returned in ranked results. Eligibility changes invalidate cached rankings for every job that has a score row for that candidate. This uses existing columns and requires no schema migration.
 
 The retention clock starts when the new code first observes a non-`POSTED` status in a successful full snapshot; the current MySQL sync does not persist a source expiration timestamp. Thus already-expired local rows start their 24-hour grace period on their first successful reconciliation after this migration. Jobs in the grace period are not processed: batch, retry, and single-job processing all require `POSTED`. Retained `candidate_job_scores` continue to reference the old `job_id`, but the deleted local JD metadata is no longer available for joining; a reposted job with a new ID is a separate record.
 
@@ -99,7 +107,7 @@ The `all` endpoints invoke the candidate service and then the job service sequen
 5. Text is cleaned by removing null/control characters, compressing spaces, normalizing excessive blank lines, and trimming.
 6. SHA-256 of the downloaded bytes is compared to the stored resume hash. An unchanged file is skipped and `CandidateRaw.resume_processed` is set true.
 7. `ResumeExtractor` sends text to the Groq client. `prepare_for_llm()` preserves the beginning and end if input exceeds 24,000 characters, omitting the middle.
-8. The extractor merges LLM skills with deterministic skill detection and canonicalization from `skill_parser.py`.
+8. The extractor merges LLM skills with the known-skill vocabulary in `skill_parser.py` as a fast path. Work-history entries include start/end dates where present, and explicitly open-ended experience totals are flagged as lower bounds.
 9. If structured output exists, an embedding is generated from cleaned text. Embedding failure is logged and does not discard the structured extraction.
 10. The service writes raw/cleaned text, JSON, embedding (if generated), hash, status, error, and processing time to `resume_processed`. The raw candidate is marked processed only after structured extraction succeeds; `PARSED_ONLY`, failed, and unsupported records remain pending for a later retry.
 
@@ -117,7 +125,7 @@ Stored parse statuses include `STRUCTURED`, `PARSED_ONLY`, `UNSUPPORTED_FORMAT`,
 1. `JobProcessingService.process_job(job_id)` loads `JobRaw` and checks that its current `jobs_posted_status` is `POSTED`; missing jobs return `not_found`, and other statuses return `job_not_eligible`.
 2. SHA-256 of the original description is compared to `JobProcessed.jd_hash`. An unchanged description with structured output is skipped and `jd_processed` is set true; a same-hash `PARSED_ONLY` row is retried.
 3. The description is cleaned and passed through `JDExtractor`, which uses the Groq client and a 24,000-character input preparation limit that retains head and tail.
-4. Deterministic known-skill extraction supplements required skills but deliberately excludes skills categorized as preferred by the LLM. Skills are normalized/deduplicated.
+4. The LLM classifies explicit required and preferred JD skills separately; the known-skill vocabulary is not used to promote arbitrary mentions to required. Both lists are normalized and deduplicated.
 5. For sufficiently long descriptions (at least 150 characters) with structured output but no required skills, `skills_extraction_uncertain` is set.
 6. A Sentence-Transformers embedding is generated if structured output exists. Embedding failure is logged while the structured result remains stored.
 7. Posting status is checked again before saving the generated result; if it changed away from `POSTED`, the result is discarded.
@@ -126,11 +134,13 @@ Stored parse statuses include `STRUCTURED`, `PARSED_ONLY`, `UNSUPPORTED_FORMAT`,
 
 `POST /process-job/batch` processes posted raw jobs that are pending or have failed/incomplete extraction, with a non-null description, sequentially and with the same configured delay. `POST /process-job/retry-failed` and `POST /process-job/{job_id}` also skip non-posted jobs.
 
-## Skill extraction and normalization
+## Skill extraction, matching, and evidence
 
-`app/parsers/skill_parser.py` supplies canonical names and aliases (for example `postgres` to `PostgreSQL`, `k8s` to `Kubernetes`, and `js` to `JavaScript`). Known skills are matched as bounded tokens so that distinct names such as Java and JavaScript are not treated as identical. LLM-provided skills are merged with deterministic findings and de-duplicated case-insensitively.
+The LLM-extracted resume and JD skill lists are the primary source; the alias/known-skill tables in `app/parsers/skill_parser.py` are a fast path, not the domain vocabulary. Generic Unicode folding, punctuation/version normalization, exact token checks, and configurable fuzzy matching handle spelling and formatting variants. The scorer also compares job-skill and candidate-skill/resume-span embeddings using `SKILL_MATCH_SIMILARITY_THRESHOLD` and `SKILL_EVIDENCE_SIMILARITY_THRESHOLD`.
 
-Resume skills are used as candidate evidence. Job required and preferred skills remain separate. Rule scoring uses required skills for the base ratio and gives a limited preferred-skill bonus.
+Before a skill is marked missing, scoring searches the full resume text, split into bounded text spans. The stored `candidate_job_scores.evidence` JSON records matched/missing skills, semantic matches, matching spans, and the closest searched span with its similarity and threshold. Similarity is evidence, not a guarantee of equivalence; thresholds should be calibrated on representative resumes and JDs. Skills listed as both required and preferred are counted once as required.
+
+When both required and preferred skills exist, `PREFERRED_SKILLS_WEIGHT` controls the share of the skill score assigned to preferred coverage, subject to `PREFERRED_SKILLS_WEIGHT_MAX`. With preferred skills only, the score is their coverage; with no JD skill requirements, the dimension is inactive.
 
 ## Embeddings and backfill
 
@@ -141,7 +151,7 @@ Embeddings are generated during successful resume/JD structuring. The backfill e
 - `POST /embeddings/backfill/resumes`
 - `POST /embeddings/backfill/jobs`
 
-PostgreSQL uses pgvector. Rule scoring queries cosine similarity for all embedded structured resumes in one SQL statement using `<=>`; this similarity is stored on the score row as a 0–100 auxiliary value.
+PostgreSQL uses pgvector. Rule scoring queries cosine similarity for all embedded structured resumes in one SQL statement using `<=>`; this similarity is stored on the score row as a 0–100 auxiliary value. Skill-level similarities are calculated from the existing local Sentence-Transformers model at scoring time and use configurable thresholds.
 
 ## Scoring flow
 
@@ -149,22 +159,24 @@ Scoring is for a job against the set of candidates with structured resumes.
 
 ### 1. Rule score
 
-`RuleScoringService.score_job_against_all_candidates(job_id)` requires a raw job and a processed job with structured JSON. For each structured resume with a corresponding raw candidate it computes:
+`RuleScoringService.score_job_against_all_candidates(job_id)` requires a posted raw job, a processed job with structured JSON, and an active, non-rejected candidate. Inactive and rejected candidates are excluded from resume selection and embedding similarity. For each eligible structured resume it computes:
 
-- **Skills:** required-skill match percentage; preferred matches can add up to 15 points, with the result capped at 100. If no required skill is present, score is 100 unless extraction is flagged uncertain, in which case it is 50.
-- **Experience:** 100 when within range; unknown candidate experience is 50; each year below the minimum subtracts 30 points; each year above the maximum subtracts 10 points. If the job has no minimum, it returns 100.
-- **Education:** 100 if any normalized candidate degree matches a requirement by substring; 40 when unverifiable or no requirement match.
-- **Location:** remote or exact city is 100; same state is 70; same country is 50 (30 for onsite); no data is 50 (30 for onsite); mismatch is 30 (20 for onsite).
+- **Skills:** when both lists exist, required coverage and preferred coverage are blended using the configured preferred-skill weight. An empty JD skill section returns 100 as a component value but does not activate the dimension; uncertain extraction uses `SKILL_UNCERTAIN_SCORE`.
+- **Experience:** total years are derived from dated work periods by merging overlaps; current roles end at the current month, and internships are included. A stated open-ended total is a lower bound. Unknown experience, unverified-history caps, and range penalties are controlled by settings.
+- **Education:** 100 if a normalized candidate degree matches a requirement by substring; `EDUCATION_UNVERIFIABLE_SCORE` is used when the requirement cannot be verified. No education requirement deactivates the dimension.
+- **Location:** normalized candidate profile location is compared with one or more JD locations. Remote, exact-city, region, same-country, unknown, and mismatch scores are settings-driven. Accent folding and `LOCATION_ALIASES` are generic; there are no built-in country-specific city aliases. A missing JD location deactivates the dimension.
 
-Rule score is the weighted mean of active dimensions. Skills are active when the JD has required skills and extraction confidence is not `no_requirement_stated`; experience is active when a minimum is specified; education is active when requirements exist; location is always active. If active weights sum to zero, the code uses 50. Configured weights are `SKILLS_WEIGHT`, `EXPERIENCE_WEIGHT`, `EDUCATION_WEIGHT`, and `LOCATION_WEIGHT`.
+Rule score is the weighted mean of active dimensions. Skills are active when required or preferred skills exist; experience is active when either end of the JD experience range exists; education is active when requirements exist; location is active only when the JD supplies a place or an explicit remote constraint. Active dimensions are renormalized over their configured `SKILLS_WEIGHT`, `EXPERIENCE_WEIGHT`, `EDUCATION_WEIGHT`, and `LOCATION_WEIGHT`. If no dimension is active, `NO_ACTIVE_DIMENSIONS_SCORE` is used.
 
 Per-pair component scores, evidence, matched/missing skills, and embedding similarity are upserted to `candidate_job_scores`.
 
 ### 2. Semantic score
 
-`SemanticScoringService` considers score rows for the job where `rule_score` exists and `semantic_score` is null. It ranks pending pairs by the mean of rule score and embedding similarity, selects up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` whose rule score meets `SEMANTIC_REVIEW_MIN_RULE_SCORE`, and sends those pairs' structured JSON to Groq for a 0–100 semantic score, strengths, weaknesses, and recommendation.
+`SemanticScoringService` considers score rows for the job where the candidate is active and non-rejected, `rule_score` exists, and `semantic_score` is null. It ranks pending pairs by the mean of rule score and embedding similarity, selects up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` whose rule score meets `SEMANTIC_REVIEW_MIN_RULE_SCORE`, and sends the structured profile, full resume text, and verified skill facts to Groq for a 0–100 semantic score, strengths, weaknesses, structured skill claims, and recommendation. Candidate eligibility is rechecked before persisting semantic results.
 
-Eligible rows are claimed with `FOR UPDATE SKIP LOCKED` to reduce duplicate work across concurrent workers. LLM review calls are made one at a time with `GROQ_BATCH_DELAY_SECONDS`. Remaining pairs receive a deterministic fallback score that blends rule score and embedding similarity; the embedding influence rises from 20% to 50% as rule score rises from 0 to 100. If one input is missing, the available input is used. LLM-reviewed and fallback rows are marked with `score_source` values and `llm_reviewed`.
+The review guard validates statements that name job skills against structured claims and the rule scorer's present/absent facts. It does not infer a claim's polarity from English negation words; unsupported or conflicting skill statements are removed.
+
+Eligible rows are claimed with `FOR UPDATE SKIP LOCKED` to reduce duplicate work across concurrent workers. LLM review calls are made one at a time with `GROQ_BATCH_DELAY_SECONDS`. Remaining pairs receive a deterministic fallback score that blends rule score and embedding similarity; the embedding influence varies between `FALLBACK_EMBEDDING_BASE_WEIGHT` and `FALLBACK_EMBEDDING_MAX_WEIGHT` as rule score rises from 0 to 100. If one input is missing, the available input is used. LLM-reviewed and fallback rows are marked with `score_source` values and `llm_reviewed`.
 
 If a semantic call fails, that score may remain null and is not finalized until a later successful semantic pass.
 
@@ -180,35 +192,43 @@ overall_score =
 
 The code does not normalize these two weights. The endpoint invalidates cached rankings for the job after committing.
 
-`GET /jobs/{job_id}/candidates` returns overall-scored rows, optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. Unknown sort fields fall back to `overall_score`. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
+`GET /jobs/{job_id}/candidates` returns overall-scored rows for active, non-rejected candidates, optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. The default `overall_score` sort and `min_score` filter use the effective score: `override_score` when present, otherwise the calculated `overall_score`. Responses keep the calculated `overall_score` and expose `effective_score` separately. Unknown sort fields fall back to effective score. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
 
-Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize, manual override, and posting-status changes invalidate variants for the job.
+Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize, manual override, posting-status changes, and candidate active-status changes invalidate variants for the job.
 
 ### Manual score override behavior
 
-`PATCH /candidate/{candidate_id}/scores/{job_id}` stores `override_score`, note, actor name, timestamp, and `score_source=manual_override`. In the current implementation, this does not update `overall_score`; ranking filters and sorting continue to use `overall_score`. Treat the override as separately recorded metadata, not as the effective ranking score.
+`PATCH /candidate/{candidate_id}/scores/{job_id}` stores `override_score`, note, actor name, timestamp, and `score_source=manual_override`. It does not overwrite the calculated `overall_score`; it becomes the `effective_score` used for ranking and minimum-score filtering once the row has a calculated overall score. Score history is also ordered by effective score. If source data invalidates the calculated score, the row is omitted from current rankings until recalculation finishes; the override remains recorded.
 
 ## Automatic scoring and manual rescore
 
-`AutoScoringService` selects only jobs with `jd_processed = true`, `jobs_posted_status = 'POSTED'`, and candidate pairs missing an overall score. It prioritizes jobs with the fewest remaining candidate pairs and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. Rule, semantic, and final scoring services independently check the current posting status. Finalization refreshes the status again before commit and rolls back if the job is no longer posted. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
+`AutoScoringService` selects only jobs with `jd_processed = true`, `jobs_posted_status = 'POSTED'`, and eligible candidate pairs missing an overall score. It prioritizes jobs with the fewest remaining eligible candidate pairs and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. Rule, semantic, and final scoring services independently check the current posting status and exclude inactive or rejected candidates. Finalization refreshes the job status before commit and rolls back if the job is no longer posted. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
 
-`POST /jobs/{job_id}/rescore` performs those same three operations for one job. It checks the Groq budget and shares the workflow Redis lock with scheduled work and other manual sync/process/score endpoints. Insufficient budget returns HTTP 429; a busy workflow returns HTTP 409, and unavailable lock coordination returns HTTP 503.
+`POST /jobs/{job_id}/rescore` queues those same three operations for one job. It checks the Groq budget before accepting work; insufficient budget returns HTTP 429.
+
+### Durable workflow queue
+
+Long-running sync, resume/job processing, and scoring POST endpoints insert a `workflow_runs` row and return HTTP 202 with a `run_id` and `status_url`. `GET /workflow-runs/{run_id}` reports `queued`, `running`, `succeeded`, or `failed`, plus the result/error. Clients should send a stable `Idempotency-Key` when retrying a submission; reusing a key with a different workflow or payload returns HTTP 409.
+
+The worker claims work with PostgreSQL `FOR UPDATE SKIP LOCKED` and an expiring lease. Expired leases are recoverable after a worker crash. Transient errors are retried with bounded exponential backoff; jobs that exhaust attempts are marked failed. A renewable Redis lock still limits execution to one workflow at a time across replicas, but lock contention requeues work rather than rejecting the HTTP request. Scheduled work is submitted to the same queue and coalesced while a scheduled pipeline is queued or running.
+
+For local development, the queue worker starts with the FastAPI lifespan, while automatic scheduling is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`. In production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate service. Enable the scheduler on one designated instance only. Apply `alembic upgrade head` before deploying this behavior. If a client receives 202, the work is durably accepted; if PostgreSQL is unavailable before enqueue, the request fails and the client should retry with the same idempotency key.
 
 ## Scheduled jobs
 
-The application starts one APScheduler dispatcher that checks due stages every minute:
+When `WORKFLOW_SCHEDULER_ENABLED=true`, APScheduler checks due stages every minute:
 
 | Stage | Interval setting | Work |
 |---|---|---|
-| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Candidate sync followed by job sync and due non-posted-JD cleanup. |
+| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 5) | Candidate sync followed by job sync and due non-posted-JD cleanup. |
 | Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sync first, then sequential resume batch followed by a job batch for posted JDs only. |
 | Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Sync and processing first, then score only posted jobs. |
 
-Intervals are measured from each stage's last completed attempt and stored in Redis, so separate application processes share cadence state and restarts do not reset it. A due downstream stage runs its prerequisites even when those stages are not otherwise due, so those stages may run more often than their configured intervals. The dispatcher itself has `max_instances=1`; a renewable Redis lock additionally prevents concurrent scheduled workflows across replicas and conflicts with manual sync, processing, and scoring routes. Manual requests receive HTTP 409 when another workflow owns the lock and HTTP 503 when lock coordination is unavailable. The lock is released only by its owner and is renewed while work is active.
+Intervals are measured from each stage's last completed attempt and stored in Redis. A Redis restart can reset this cadence state. A due downstream stage runs its prerequisites even when those stages are not otherwise due, so those stages may run more often than their configured intervals. The dispatcher itself has `max_instances=1`; it enqueues due pipeline work, which shares the durable queue with manual sync, processing, and scoring requests. The renewable Redis lock prevents overlapping execution across replicas; busy work stays queued and Redis coordination errors are retried by the worker.
 
-An exception in a pipeline stage stops later stages for that tick and is logged; the next dispatcher tick retries stages that have not completed. Per-record failures stay identified in batch summaries and cause due scoring to be deferred; scoring is retried at its next configured interval after the prerequisite processing pass. `PARSED_ONLY` resume and JD records remain pending for retry. Due scheduler runs are persisted in `workflow_execution_logs` with start/completion times, overall status, stage summaries, and errors; lock contention is recorded as skipped, while idle dispatcher ticks are omitted. Scheduled execution does not authenticate through HTTP routes.
+An exception in a pipeline stage stops later stages for that tick and is logged; the next dispatcher tick retries stages that have not completed. Per-record failures stay identified in batch summaries and cause due scoring to be deferred; scoring is retried at its next configured interval after the prerequisite processing pass. `PARSED_ONLY` resume and JD records remain pending for retry. Executed scheduler runs are persisted in `workflow_execution_logs` with start/completion times, overall status, stage summaries, and errors; idle dispatcher ticks are omitted. Scheduled execution does not authenticate through HTTP routes.
 
-During shutdown, the FastAPI lifespan pauses APScheduler and waits for active coordinated pipeline tasks to finish before shutting the scheduler down. Batch processors and single-record processing endpoints both use PostgreSQL claims. Batch claims are renewed before each item; success and normal failure paths release them, and abandoned claims become eligible after the configured timeout. Set `PROCESSING_CLAIM_TIMEOUT_MINUTES` longer than the expected duration of one record-processing attempt. Apply all Alembic migrations before deploying code that uses these claim columns or the execution log table.
+During shutdown, the FastAPI lifespan pauses APScheduler and stops the queue worker; an interrupted run is requeued and its lease can also be recovered after expiry. Batch processors and single-record processing services use PostgreSQL claims. Batch claims are renewed before each item; success and normal failure paths release them, and abandoned claims become eligible after the configured timeout. Set `PROCESSING_CLAIM_TIMEOUT_MINUTES` longer than the expected duration of one record-processing attempt. Apply all Alembic migrations before deploying code that uses these claim columns, execution logs, or queue table.
 
 ## Data model
 
@@ -216,7 +236,7 @@ All target tables are PostgreSQL tables defined in `app/database/models/` and ma
 
 | Table | Role |
 |---|---|
-| `candidate_raw` | Source candidate fields, location/contact metadata, sync flags, `resume_processed`, resume claim owner/time. |
+| `candidate_raw` | Source candidate fields, location/contact metadata, `active_status`, `is_rejected`, sync flags, `resume_processed`, resume claim owner/time. |
 | `jobs_raw` | Source job fields/description, sync flags, `jd_processed`, JD claim owner/time. |
 | `job_status_retention` | First successful local observation time for a non-`POSTED` job, used for the 24-hour purge. |
 | `sync_metadata` | Last successful sync cursor per entity (`candidate`, `job`). |
@@ -225,12 +245,13 @@ All target tables are PostgreSQL tables defined in `app/database/models/` and ma
 | `candidate_job_scores` | Rule/semantic/overall scores, component evidence, LLM review fields, source, override audit data. |
 | `api_keys` | API-key hash/prefix, scope, status, creator, rate limit, and lifecycle timestamps. |
 | `workflow_execution_logs` | Scheduler run start/completion, overall outcome, stage summaries, and failure details. |
+| `workflow_runs` | Durable manual/scheduled workflow queue, idempotency key, lease, retry count, result, and error. |
 
 Structured extraction JSON and several list/evidence values are stored as text containing JSON rather than as native JSON columns. Candidate/job identifiers in processed and score tables are not declared as foreign keys in the ORM models. API-key `created_by_id` is a self-reference.
 
 ## Redis and external services
 
-- **Redis async client:** fixed-window per-key rate-limit counter, distributed workflow lock, ranked-candidate cache.
+- **Redis async client:** fixed-window per-key rate-limit counter, distributed execution lock, ranked-candidate cache, and scheduler stage timestamps.
 - **Redis sync client:** daily Groq token usage; it is separate because Groq extraction may run from a worker thread.
 - **Token accounting:** counts Groq response `total_tokens`, stores a per-calendar-date counter, and expires it after two days. The configured budget check is an application-level gate, not a reservation system.
 - **Groq:** JSON-mode chat completion for resume/JD extraction and semantic review; rate-limit errors are retried up to three times with increasing 15-second multiples. Token accounting errors are logged without failing the Groq call.
@@ -242,14 +263,14 @@ Structured extraction JSON and several list/evidence values are stored as text c
 
 `alembic/env.py` loads the PostgreSQL URL from application settings and uses model metadata for migration context. Apply schema revisions with `alembic upgrade head`. Migration files under `alembic/versions/` capture the evolving raw/processed, vector, score, API-key, and override schema.
 
-Run automated tests with `python -m pytest -q`. Current test modules cover API-key management, scoring/ranking, scoring service integrity, similarity conversion, rule-engine behavior, and skill parsing.
+Run automated tests with `python -m pytest -q`. Focused scoring tests include 13 resume/JD fixtures across industries and seniority levels, including missing JD sections and accented non-English text. The focused command and latest user-reported result are recorded in [SCORING_FIX_ANALYSIS.md](./SCORING_FIX_ANALYSIS.md).
 
 ## Implementation caveats to keep in mind
 
-- API route scope checks are intersection-based. `read_write` expands to read/write permissions for read routes, but `key_admin` is a separate scope. The score-admin router is mounted under `read_write`, while its override handler additionally requires `key_admin`; no single currently-valid key scope satisfies both dependencies. See [auth.md](./auth.md).
+- API route scope checks are intersection-based. `read_write` expands to read/write permissions for read routes, while `key_admin` is separate. The score-admin router allows either scope at router level; rescore requires `read_write`, and manual override requires `key_admin`. See [auth.md](./auth.md).
 - A key with only `write` is valid in storage but does not satisfy either mounted read or backend router dependency (`read_write` is required for backend routes).
-- The manual override value does not affect the current ranking calculation.
-- Source sync upserts do not reset processing flags; changed source data may need explicit reprocessing if its corresponding raw flag is already true.
+- Manual overrides are used as `effective_score` for ranking and minimum-score filtering, while `overall_score` remains the calculated score.
+- Source sync resets processing flags and invalidates dependent score rows for updated content.
 - Redis rate-limit failures are fail-open. If Redis token-usage reads fail, the code reports zero used tokens, so the budget gate may allow work; the budget is not an atomic reservation. Neither mechanism should be treated as a hard distributed quota.
 - Redis stores the scheduler's due-stage timestamps and coordinates active work across replicas. Redis availability is required for scheduler and manual workflow execution.
 - PostgreSQL processing claims are recovered after `PROCESSING_CLAIM_TIMEOUT_MINUTES`; choose a timeout longer than the longest expected individual processing attempt.

@@ -1,6 +1,6 @@
 # Scoring Engine
 
-Scoring Engine is an asynchronous FastAPI service that copies candidates and selected job content from a source MySQL database into PostgreSQL, separately reconciles job posting statuses, processes resumes and job descriptions, and calculates candidate-to-job scores. It exposes protected REST endpoints and runs periodic sync, processing, and scoring jobs in the same application process.
+Scoring Engine is an asynchronous FastAPI service that copies candidates and selected job content from a source MySQL database into PostgreSQL, separately reconciles job posting statuses, processes resumes and job descriptions, and calculates candidate-to-job scores. It exposes protected REST endpoints and a durable PostgreSQL workflow queue. A queue worker runs by default for local use; periodic sync, processing, and scoring are opt-in.
 
 There is no web UI in this repository. Clients integrate through the API.
 
@@ -13,19 +13,21 @@ There is no web UI in this repository. Clients integrate through the API.
 
 ## Main capabilities
 
-- Initial and incremental candidate/job content synchronization, full-snapshot posting-status reconciliation, and delayed local cleanup for non-posted jobs.
+- Initial and incremental candidate/job content synchronization, full-snapshot candidate/job status reconciliation, and delayed local cleanup for non-posted jobs.
 - Resume download from S3, PDF/DOCX text extraction, LLM structuring, skill normalization, and embeddings.
 - Job-description structuring and embeddings.
-- Rule-based candidate/job scoring, selective LLM semantic reviews, fallback scores, and ranked results.
+- Configurable rule-based scoring for active, non-rejected candidates and posted jobs, with full-resume skill evidence, selective evidence-checked LLM reviews, fallback scores, and ranked results.
 - Persisted API keys with scopes, last-used metadata, revocation, and per-key rate limits.
 - Scheduled synchronization, processing, and scoring.
+
+Scoring behavior, validation evidence, and the candidate 3 case study are documented in [SCORING_FIX_ANALYSIS.md](./SCORING_FIX_ANALYSIS.md). Scoring thresholds, component weights, location aliases, and experience confidence controls are configurable; see `.env.example`.
 
 ## Requirements
 
 - Python 3.10 or later (the source uses modern union type syntax).
 - A source MySQL database with `candidate` and `jobs` tables and the columns queried in `app/repositories/mysql/`.
 - PostgreSQL with the pgvector extension available. The project stores embeddings as `vector` columns and uses pgvector operators in scoring queries.
-- Redis for rate-limit counters, ranking-result caching, rescoring locks, and Groq token accounting.
+- Redis for rate-limit counters, ranking-result caching, workflow execution locks, scheduler state, and Groq token accounting.
 - AWS S3 access for resume processing.
 - Groq API access for extraction and semantic review.
 - A Sentence-Transformers model that matches the configured embedding dimensions.
@@ -92,7 +94,7 @@ AWS_BUCKET_NAME=replace_me
 AWS_REGION=ap-south-1
 ```
 
-The numeric values above are examples, not project-prescribed production values. Select weights and limits for the deployment. The rule and semantic weights are multiplied directly into the overall score; configure them to sum to 1 if the intended result is a 0–100 weighted average. `SYNC_INTERVAL_MINUTES` defaults to `2`, `MYSQL_TIMEZONE` to `Asia/Kolkata`, `DEBUG` to `false`, and `EMBEDDINGS_DIMENSIONS` to `384`. AWS settings and `GROQ_API_KEY` have empty-string defaults but are needed by their respective runtime flows. `EMBEDDING_MODEL_NAME` also defaults to an empty string and must be set to a valid model name.
+The numeric values above are examples, not project-prescribed production values. Select weights and limits for the deployment. The rule and semantic weights are multiplied directly into the overall score; configure them to sum to 1 if the intended result is a 0–100 weighted average. `SYNC_INTERVAL_MINUTES` defaults to `5`, `MYSQL_TIMEZONE` to `Asia/Kolkata`, `DEBUG` to `false`, and `EMBEDDINGS_DIMENSIONS` to `384`. AWS settings and `GROQ_API_KEY` have empty-string defaults but are needed by their respective runtime flows. `EMBEDDING_MODEL_NAME` also defaults to an empty string and must be set to a valid model name.
 
 Run database migrations against PostgreSQL and create the first key-admin key:
 
@@ -116,21 +118,22 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 | Route(s) | Purpose |
 |---|---|
 | `GET /health` | Public liveness response. |
-| `POST /sync/initial/{candidates,jobs,all}` | Initial import from MySQL. |
-| `POST /sync/incremental/{candidates,jobs,all}` | Import source rows updated since the saved sync timestamp. |
-| `POST /process-resume/{candidate_id}` | Process one resume. |
-| `POST /process-resume/batch` | Sequential resume backfill. |
-| `POST /process-resume/batch-parallel` | Concurrent resume download/extraction, serialized LLM structuring. |
-| `POST /process-job/{job_id}` | Process one job description. |
-| `POST /process-job/batch` | Process jobs awaiting description processing. |
-| `POST /process-job/retry-failed` | Retry job rows in `PARSED_ONLY` state. |
-| `POST /generate-score/{job_id}` | Generate rule scores for a job and structured resumes. |
-| `POST /generate-semantic-score/{job_id}` | LLM-review eligible pairs and fallback-score the remainder. |
-| `POST /finalize-score/{job_id}` | Calculate overall scores where rule and semantic scores exist. |
+| `POST /sync/initial/{candidates,jobs,all}` | Queue an initial import from MySQL; returns `202` and a run ID. |
+| `POST /sync/incremental/{candidates,jobs,all}` | Queue an incremental source import; returns `202` and a run ID. |
+| `POST /process-resume/{candidate_id}` | Queue processing for one resume; returns `202` and a run ID. |
+| `POST /process-resume/batch` | Queue sequential resume backfill; returns `202` and a run ID. |
+| `POST /process-resume/batch-parallel` | Queue resume backfill with concurrent download/extraction; returns `202` and a run ID. |
+| `POST /process-job/{job_id}` | Queue processing for one job description; returns `202` and a run ID. |
+| `POST /process-job/batch` | Queue processing for jobs awaiting description processing. |
+| `POST /process-job/retry-failed` | Queue retries for job rows in `PARSED_ONLY` state. |
+| `POST /generate-score/{job_id}` | Queue rule scoring for a job and structured resumes. |
+| `POST /generate-semantic-score/{job_id}` | Queue semantic review and fallback scoring. |
+| `POST /finalize-score/{job_id}` | Queue final score calculation. |
+| `GET /workflow-runs/{run_id}` | Read queued/running/succeeded/failed status and the result or error. |
 | `GET /jobs/{job_id}/candidates` | Read ranked candidates with pagination/filter/sort parameters. |
 | `GET /candidate/{candidate_id}` and `/candidate/{candidate_id}/scores` | Read candidate details and score history. |
 | `GET /jobs/{job_id}` | Read job details. |
-| `POST /jobs/{job_id}/rescore` | Run rule, semantic, and final scoring in sequence under a Redis lock. |
+| `POST /jobs/{job_id}/rescore` | Queue rule, semantic, and final scoring in sequence. |
 | `PATCH /candidate/{candidate_id}/scores/{job_id}` | Store a manual override and audit note. |
 | `POST /embeddings/backfill/{resumes,jobs}` | Generate embeddings for structured records that lack one. |
 | `GET /groq-budget` | Read today's token-use counters and configured budget. |
@@ -146,13 +149,13 @@ Run the test suite from the repository root:
 python -m pytest -q
 ```
 
-Tests are grouped in `tests/` and cover API-key management, service integrity, skill parsing, rule scoring, similarity, and scoring/ranking behavior. Test database and external-service fixtures are defined in the test setup; provide any required local test infrastructure before running the suite.
+Tests are grouped in `tests/` and cover API-key management, durable workflow queueing, scheduler behavior, service integrity, skill parsing, rule scoring, similarity, and scoring/ranking behavior. Test database and external-service fixtures are defined in the test setup; provide any required local test infrastructure before running the suite.
 
 ## Repository map
 
 | Path | Responsibility |
 |---|---|
-| `app/main.py` | FastAPI app, router registration, route-group auth dependencies, scheduler lifecycle, health endpoint. |
+| `app/main.py` | FastAPI app, router registration, route-group auth dependencies, queue/scheduler lifecycle, health endpoint. |
 | `app/api/` | HTTP endpoints and request/response wiring. |
 | `app/config/` | Pydantic settings and Loguru logging. |
 | `app/core/` | API-key lifecycle/auth, Redis clients, rate limiting, workflow locking, caching, token accounting. |
@@ -164,7 +167,7 @@ Tests are grouped in `tests/` and cover API-key management, service integrity, s
 | `app/llm/` | Groq client, resume/JD extraction prompts, and semantic matcher. |
 | `app/embeddings/` | Sentence-Transformers embedding generation. |
 | `app/scoring/` | Rule scoring, skill matching, and similarity calculations. |
-| `app/workers/` | APScheduler jobs for sync, processing, and scoring. |
+| `app/workers/` | Durable workflow queue worker and APScheduler dispatcher. |
 | `alembic/` | PostgreSQL schema migration history. |
 | `scripts/` | Bootstrap API key and score-validation utilities. |
 | `tests/` | Automated unit/integration tests. |
@@ -172,9 +175,12 @@ Tests are grouped in `tests/` and cover API-key management, service integrity, s
 ## Operational notes
 
 - Redis rate limiting intentionally allows requests if its rate-limit check errors; this keeps authentication available but means the limit is not enforced during that outage. Redis locks and cache/token behavior have separate failure handling; details are in [architecture.md](./architecture.md).
-- Resume files are downloaded and parsed in the API/scheduler process. Only PDF and DOCX are accepted.
+- Resume files are downloaded and parsed by the workflow worker. Only PDF and DOCX are accepted.
 - Groq calls are external and can be rate-limited; batch flows insert `GROQ_BATCH_DELAY_SECONDS` pauses.
-- A coordinated scheduler workflow runs sync, processing, and scoring in dependency order. A renewable Redis lock prevents another replica or manual sync/process/score endpoint from running the same workflow concurrently; Redis must be available for these operations.
-- Scheduler outcomes are persisted in `workflow_execution_logs`; the FastAPI lifespan drains the active scheduled workflow before shutdown. Apply `alembic upgrade head` when deploying schema changes.
-- A manually stored `override_score` does not replace `overall_score` or the column used to sort ranked candidates in the current implementation.
-- Review [auth.md](./auth.md) for current scope behavior, including the score-override endpoint's additional scope check.
+- Manual sync, resume/job processing, and scoring POSTs return `202 Accepted` with a `run_id`; poll `GET /workflow-runs/{run_id}` for the result. Send a stable, unique `Idempotency-Key` when retrying a submission.
+- Workflow runs are persisted in PostgreSQL. App workers claim them with expiring leases and retry transient failures; the Redis lock still ensures only one workflow executes at a time across replicas. Scheduler work is enqueued into the same queue.
+- For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development.
+- Automatic sync/processing/scoring is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`; keep it enabled on one designated instance only.
+- Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `alembic upgrade head` before deploying this queue change.
+- A manual `override_score` preserves calculated `overall_score` and becomes `effective_score` for ranking and minimum-score filtering once finalization has completed.
+- Review [auth.md](./auth.md) for current scope behavior: score overrides require `key_admin`; rescore requires `read_write`.

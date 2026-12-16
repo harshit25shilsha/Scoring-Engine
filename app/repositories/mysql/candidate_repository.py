@@ -38,3 +38,11 @@ class CandidateRepository:
         """)
         result = await self.db.execute(query, {"since": since})
         return [dict(row._mapping) for row in result]
+
+    async def get_all_active_statuses(self) -> Sequence[dict]:
+        query = text("""
+            SELECT candidate_id, active_status, is_rejected
+            FROM candidate
+        """)
+        result = await self.db.execute(query)
+        return [dict(row._mapping) for row in result]

@@ -1,13 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.workflow_execution import run_manual_workflow
+from app.api.workflow_execution import enqueue_manual_workflow
 from app.database.session import get_postgres_session
 from app.database.models import ApiKey
-from app.core.auth import require_admin_scope
+from app.core.auth import require_admin_scope, require_scope
 from app.core.token_budget import has_sufficient_budget, get_remaining_budget
-from app.services.rule_scoring_service import RuleScoringService
-from app.services.semantic_scoring_service import SemanticScoringService
 from app.services.final_scoring_service import FinalScoringService
 from app.schemas.score_override import ScoreOverrideRequest
 
@@ -16,10 +14,14 @@ from app.schemas.score_override import ScoreOverrideRequest
 router = APIRouter(tags=["scoring-admin"])
 
 
-@router.post("/jobs/{job_id}/rescore")
+@router.post(
+    "/jobs/{job_id}/rescore",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_scope("read_write"))],
+)
 async def rescore_job_now(
     job_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     if not has_sufficient_budget():
         remaining = get_remaining_budget()
@@ -28,24 +30,11 @@ async def rescore_job_now(
             detail=f"Insufficient Groq token budget remaining today ({remaining} tokens). Try again tomorrow.",
         )
 
-    async def rescore():
-        rule_service = RuleScoringService(db)
-        semantic_service = SemanticScoringService(db)
-        final_service = FinalScoringService(db)
-
-        rule_result = await rule_service.score_job_against_all_candidates(job_id)
-        semantic_result = await semantic_service.generate_semantic_scores_for_job(job_id)
-        final_result = await final_service.finalize_scores_for_job(job_id)
-
-        return {
-            "job_id": job_id,
-            "status": "completed",
-            "rule": rule_result,
-            "semantic": semantic_result,
-            "final": final_result,
-        }
-
-    return await run_manual_workflow(rescore)
+    return await enqueue_manual_workflow(
+        "rescore_job",
+        {"job_id": job_id},
+        idempotency_key=idempotency_key,
+    )
 
 
 @router.patch("/candidate/{candidate_id}/scores/{job_id}")

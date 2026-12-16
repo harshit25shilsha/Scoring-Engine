@@ -1,12 +1,12 @@
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.config.logging import logger
-from app.database.models import CandidateJobScore, JobRaw
+from app.database.models import CandidateJobScore, CandidateRaw, JobRaw
 from app.services.job_eligibility import is_job_posted
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
 
@@ -40,10 +40,17 @@ class FinalScoringService:
             return {"job_id": job_id, "status": "job_not_eligible"}
 
         result = await self.db.execute(
-            select(CandidateJobScore).where(
+            select(CandidateJobScore)
+            .join(
+                CandidateRaw,
+                CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
+            )
+            .where(
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_not(None),
+                CandidateRaw.active_status.is_(True),
+                CandidateRaw.is_rejected.is_not(True),
             )
         )
         scores = result.scalars().all()
@@ -55,6 +62,8 @@ class FinalScoringService:
                 + score_row.semantic_score * settings.SEMANTIC_SCORE_WEIGHT
             )
             score_row.overall_score = round(overall, 2)
+            if score_row.override_score is not None:
+                score_row.score_source = "manual_override"
             score_row.generated_at = datetime.now(timezone.utc)
             updated += 1
 
@@ -102,6 +111,7 @@ class FinalScoringService:
             "candidate_id": candidate_id,
             "job_id": job_id,
             "override_score": override_score,
+            "effective_score": override_score,
             "override_note": note,
             "overridden_by": overridden_by,
             "score_source":"manual_override",
@@ -133,21 +143,34 @@ class FinalScoringService:
             logger.info(f"[cache] hit for job={job_id} page={page}")
             return cached
 
-        query = select(CandidateJobScore).where(
-            CandidateJobScore.job_id == job_id,
-            CandidateJobScore.overall_score.is_not(None),
+        effective_score = func.coalesce(
+            CandidateJobScore.override_score,
+            CandidateJobScore.overall_score,
+        )
+        query = (
+            select(CandidateJobScore)
+            .join(
+                CandidateRaw,
+                CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
+            )
+            .where(
+                CandidateJobScore.job_id == job_id,
+                CandidateJobScore.overall_score.is_not(None),
+                CandidateRaw.active_status.is_(True),
+                CandidateRaw.is_rejected.is_not(True),
+            )
         )
 
         if min_score is not None:
-            query = query.where(CandidateJobScore.overall_score >= min_score)
+            query = query.where(effective_score >= min_score)
 
         sort_column_map = {
-            "overall_score": CandidateJobScore.overall_score,
+            "overall_score": effective_score,
             "rule_score": CandidateJobScore.rule_score,
             "semantic_score": CandidateJobScore.semantic_score,
             "experience_score": CandidateJobScore.experience_score,
         }
-        sort_column = sort_column_map.get(sort_by, CandidateJobScore.overall_score)
+        sort_column = sort_column_map.get(sort_by, effective_score)
         query = query.order_by(
             sort_column.desc() if sort_order == "desc" else sort_column.asc()
         )
@@ -163,6 +186,11 @@ class FinalScoringService:
             {
                 "candidate_id": s.candidate_id,
                 "overall_score": s.overall_score,
+                "effective_score": (
+                    s.override_score
+                    if s.override_score is not None
+                    else s.overall_score
+                ),
                 "rule_score": s.rule_score,
                 "semantic_score": s.semantic_score,
                 "skills_score": s.skills_score,

@@ -30,6 +30,14 @@ python -m pip install -r requirements.txt
 
 Create `.env` and fill in the service/database/provider settings. Do not copy real credentials into source control.
 
+Create an empty PostgreSQL target database and ensure the PostgreSQL server has the pgvector extension installed. Connect to the target database as a role allowed to create extensions, then run:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+The Alembic revisions add vector columns and indexes but do not install/enable the server extension for you.
+
 Apply the PostgreSQL schema migrations:
 
 ```powershell
@@ -61,6 +69,14 @@ Invoke-RestMethod -Method Get -Uri "${baseUrl}/health"
 
 The health endpoint is public and should return a JSON status. FastAPI's interactive docs are available at `http://127.0.0.1:8000/docs`; protected requests still need an API key.
 
+For production, run the queue worker as a separate process/service so scoring work does not compete with API request handling. Set `WORKFLOW_WORKER_ENABLED=false` on API instances, then run one worker initially with the same environment and database:
+
+```powershell
+python -m app.workers.workflow_queue_worker
+```
+
+The worker claims persisted jobs and recovers expired leases. Automatic scheduling is disabled by default; set `WORKFLOW_SCHEDULER_ENABLED=true` on one designated API instance to submit due runs to the same queue.
+
 ## Create API keys for use
 
 Use the bootstrap key to create a backend key. Replace the sample name/rate as needed:
@@ -84,7 +100,7 @@ $headers = @{ "X-API-Key" = $apiKey }
 
 `$apiKey` is a plaintext secret returned once. Store it securely. Use a separate `read` key for a read-only client. A `write`-only key can be created, but the currently mounted backend routes require `read_write`, so use `read_write` for sync, processing, embeddings, and scoring.
 
-The management endpoints (`/admin/api-keys...`) require the `key_admin` scope. Most operational routes use `read_write`; read routes accept `read` or `read_write`. A known scope mismatch currently makes the manual score-override endpoint inaccessible to any single valid key; see [auth.md](./auth.md).
+The management endpoints (`/admin/api-keys...`) require the `key_admin` scope. Most operational routes use `read_write`; read routes accept `read` or `read_write`. The full rescore endpoint requires `read_write`; manual score overrides require `key_admin`. See [auth.md](./auth.md).
 
 ## Recommended first data run
 
@@ -98,24 +114,59 @@ For a first run, explicitly execute the stages in order. This avoids depending o
 
 Initial synchronization is idempotent at the source ID level: repeated imports upsert the same candidate/job rows.
 
+Manual sync, resume/job processing, and scoring `POST` requests now return **202 Accepted** with a `run_id`; they are queued, not completed synchronously. Poll the returned `status_url` for the final `result` or `error`. Use the same unique `Idempotency-Key` if retrying a request after a timeout.
+
+To supply an idempotency key, copy the API headers and add a unique value; retain and reuse that value only when retrying the same request:
+
+```powershell
+$workflowHeaders = @{} + $headers
+$workflowHeaders["Idempotency-Key"] = [guid]::NewGuid().ToString()
+```
+
+Define this helper after setting `$baseUrl` and `$headers`:
+
+```powershell
+function Wait-WorkflowRun {
+  param([Parameter(Mandatory = $true)]$AcceptedRun)
+
+  $statusUri = $baseUrl.TrimEnd("/") + $AcceptedRun.status_url
+  $delaySeconds = 2
+  do {
+    $run = Invoke-RestMethod -Method Get -Uri $statusUri -Headers $headers
+    if ($run.status -in @("queued", "running")) {
+      Start-Sleep -Seconds $delaySeconds
+      $delaySeconds = [Math]::Min($delaySeconds * 2, 15)
+    }
+  } while ($run.status -in @("queued", "running"))
+
+  if ($run.status -eq "failed") {
+    throw "Workflow $($run.run_id) failed: $($run.error)"
+  }
+  return $run.result
+}
+```
+
 ### 1. Import candidates and jobs
 
 Use a backend `read_write` key:
 
 ```powershell
-$syncResult = Invoke-RestMethod `
+$syncAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/sync/initial/all" `
   -Headers $headers
+$syncResult = Wait-WorkflowRun $syncAccepted
 $syncResult
 ```
 
-This calls candidate sync first, then job sync. Each result includes `entity`, `mode`, `synced_count`, and `status`. Content synchronization selects:
+This queues candidate sync followed by job sync. After the run succeeds, each result includes `entity`, `mode`, `synced_count`, and `status`. Content synchronization selects:
 
 - candidates with `active_status = 1` and not rejected;
 - jobs with `job_status = 1`.
 
 After the JD content upsert, job sync separately fetches the latest `job_id` and `jobs_posted_status` for every source job, including jobs where `job_status = 0`. It updates only the status of matching existing PostgreSQL rows; it does not create missing historical JD rows or reprocess JD content. Incremental job sync performs this full status reconciliation even when the changed job is not returned by the content query.
+
+Candidate sync also fetches every source `candidate_id`, `active_status`, and `is_rejected`, independently of the active/non-rejected content query. On both initial and incremental sync it updates eligibility for existing PostgreSQL candidate rows, including candidates no longer returned by the content query. Failed or incomplete snapshots are not applied. Eligibility changes invalidate cached rankings for jobs associated with affected candidates.
 
 The first successful snapshot that sees a job in any status other than `POSTED` starts its 24-hour local retention timer. If it returns to `POSTED`, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `alembic upgrade head` before deploying this behavior to create the tracking table.
 
@@ -124,10 +175,15 @@ The candidate source table must provide a resume filename and S3 URL for each ca
 For subsequent imports, use:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri "${baseUrl}/sync/incremental/all" -Headers $headers
+$incrementalSyncAccepted = Invoke-RestMethod `
+  -Method Post `
+  -Uri "${baseUrl}/sync/incremental/all" `
+  -Headers $headers
+$incrementalSyncResult = Wait-WorkflowRun $incrementalSyncAccepted
+$incrementalSyncResult
 ```
 
-Incremental content sync checks source `updated_at` against the saved per-entity cursor in PostgreSQL; job posting-status reconciliation is independent of that content filter. Syncing changed rows does not automatically clear their `resume_processed`/`jd_processed` flags. If already-processed content changes and needs updated extracted data, explicitly call its single-record processing endpoint. A posting-status-only change does not require reprocessing.
+Incremental content sync checks source `updated_at` against the saved per-entity cursor in PostgreSQL; job posting-status reconciliation is independent of that content filter. Syncing an updated candidate or job marks its processing pending, invalidates dependent score rows and clears affected ranking caches. The next processing/scoring pass rebuilds those results; content hashes avoid repeating extraction when the resume or JD itself is unchanged. A posting-status-only change does not require reprocessing.
 
 ### 2. Process resumes
 
@@ -135,10 +191,12 @@ Resume processing starts from a candidate ID already present in PostgreSQL. It d
 
 ```powershell
 $candidateId = 123
-Invoke-RestMethod `
+$resumeAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-resume/${candidateId}" `
   -Headers $headers
+$resumeResult = Wait-WorkflowRun $resumeAccepted
+$resumeResult
 ```
 
 The service then:
@@ -149,8 +207,8 @@ The service then:
 4. Extracts text from a `.pdf` or `.docx` file. Other extensions are unsupported.
 5. Cleans the extracted text. For LLM input longer than 24,000 characters, it retains the beginning and ending sections and omits the middle.
 6. Computes a SHA-256 hash of the downloaded bytes. If unchanged from the stored hash, it skips extraction and reports `unchanged`.
-7. Calls Groq to produce structured resume data: profile/name, designation, experience, skills, education, work history, certifications, and summary.
-8. Adds deterministic skill detection and canonicalization to the LLM skill list.
+7. Calls Groq to produce structured resume data including profile/name, designation, experience, skills, education, dated work history, certifications, and summary. Open-ended stated experience is retained as a lower bound.
+8. Adds known-skill detection as a fast path; generic normalization and embedding-based matching are also applied during scoring.
 9. Generates an embedding from cleaned text when structured extraction succeeds.
 10. Stores the raw text, cleaned text, structured JSON, embedding (if generated), hash, parse status, error, and timestamp in `resume_processed`.
 
@@ -166,24 +224,30 @@ Possible single-resume response statuses include:
 | `failed` | Download, extraction, or another processing step failed. |
 | `not_found` | Candidate ID does not exist in PostgreSQL. |
 
+Existing extracted data is not automatically refreshed just because prompts or scoring settings change. The processor skips an unchanged file hash; the current endpoint has no force-reextract option. To reapply extraction changes to unchanged content, an operator must intentionally invalidate the stored processing hash and processed flag before processing it again.
+
 For a bulk run, process pending candidate rows sequentially:
 
 ```powershell
-Invoke-RestMethod `
+$resumeBatchAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-resume/batch" `
   -Headers $headers
+$resumeBatchResult = Wait-WorkflowRun $resumeBatchAccepted
+$resumeBatchResult
 ```
 
-The response summarizes pending, succeeded, skipped, and failed counts, plus failed details. `structured` and `parsed_only` count as succeeded by the batch. The batch pauses `GROQ_BATCH_DELAY_SECONDS` between candidates.
+The completed run result summarizes pending, succeeded, skipped, and failed counts, plus failed details. `structured` and `parsed_only` count as succeeded by the batch. The batch pauses `GROQ_BATCH_DELAY_SECONDS` between candidates.
 
 To speed up file I/O for a large backlog, use:
 
 ```powershell
-Invoke-RestMethod `
+$parallelResumeAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-resume/batch-parallel" `
   -Headers $headers
+$parallelResumeResult = Wait-WorkflowRun $parallelResumeAccepted
+$parallelResumeResult
 ```
 
 This parallelizes S3 download, extraction, and cleaning with a concurrency limit of five. Groq structuring and embedding remain sequential and delayed, so this does not increase Groq request concurrency.
@@ -194,10 +258,12 @@ Job descriptions are already stored in `jobs_raw` after synchronization. Process
 
 ```powershell
 $jobId = 456
-Invoke-RestMethod `
+$jobAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-job/${jobId}" `
   -Headers $headers
+$jobResult = Wait-WorkflowRun $jobAccepted
+$jobResult
 ```
 
 The service:
@@ -206,8 +272,8 @@ The service:
 2. Loads `JobRaw.job_description`; returns `no_description` if it is empty or `not_found` for an unknown job ID.
 3. Hashes the original text. If unchanged, it rechecks the posting status before reporting `unchanged` and setting `jd_processed=true`.
 4. Cleans the text and passes up to 24,000 characters to Groq, preserving its beginning and ending when truncation is needed.
-5. Extracts job title, required/preferred skills, experience range, education requirements, responsibilities, employment type, and summary.
-6. Supplements required skills with deterministic known-skill matches, keeping LLM-preferred skills out of the required set.
+5. Extracts job title, explicitly required and preferred skills, experience range, education requirements, responsibilities, employment type, and summary.
+6. Normalizes/deduplicates the extracted skills; known-skill recognition is a fast path and does not promote arbitrary JD mentions to required skills.
 7. Marks skills extraction as uncertain when the description is at least 150 characters, structured output exists, and no required skills were found.
 8. Generates an embedding when structured output is available.
 9. Rechecks posting status before storing the result; if the job is no longer posted, it discards the generated result.
@@ -216,52 +282,64 @@ The service:
 Possible single-job statuses are `structured`, `parsed_only`, `unchanged`, `no_description`, `not_found`, and `job_not_eligible`. A `parsed_only` job remains pending but is retried only while its posting status is `POSTED`. Retry stored parsed-only job extractions with:
 
 ```powershell
-Invoke-RestMethod `
+$retryJobsAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-job/retry-failed" `
   -Headers $headers
+$retryJobsResult = Wait-WorkflowRun $retryJobsAccepted
+$retryJobsResult
 ```
 
 Process a pending batch with:
 
 ```powershell
-Invoke-RestMethod `
+$jobBatchAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/process-job/batch" `
   -Headers $headers
+$jobBatchResult = Wait-WorkflowRun $jobBatchAccepted
+$jobBatchResult
 ```
 
 Job batches are sequential, process only `POSTED` JDs, and use `GROQ_BATCH_DELAY_SECONDS` between attempts. Single-job processing and failed-structuring retries also skip non-posted jobs.
 
+As with resumes, unchanged JD content is skipped by hash. Prompt changes alone do not re-extract an already-structured JD; deliberately invalidate its stored processing hash and processed flag before reprocessing if updated extraction is required.
+
 ### 4. Generate scores
 
-There are three explicit scoring stages. The job description and candidate resumes must have structured output before they can be used, and the job must have `jobs_posted_status = 'POSTED'`. This exact field is the scoring-eligibility source of truth; `job_status` is not an additional scoring condition. Automatic and direct scoring stages check eligibility. A non-posted job is skipped, while its historical job and score rows are retained.
+There are three scoring stages. The job description and candidate resumes must have structured output before they can be used, the job must have `jobs_posted_status = 'POSTED'`, and the candidate must be active and not rejected. These conditions apply to automatic scoring, direct scoring calls, and ranked results. `jobs_posted_status` is the sole job eligibility field; `job_status` is not an additional scoring condition. Non-posted jobs and ineligible candidates are excluded without deleting their score rows.
 
 ```powershell
 # Stage 1: rule scores for all structured resumes against this job
-Invoke-RestMethod `
+$ruleScoreAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/generate-score/${jobId}" `
   -Headers $headers
+$ruleScoreResult = Wait-WorkflowRun $ruleScoreAccepted
+$ruleScoreResult
 
 # Stage 2: LLM review of selected candidates and fallback scores for others
-Invoke-RestMethod `
+$semanticScoreAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/generate-semantic-score/${jobId}" `
   -Headers $headers
+$semanticScoreResult = Wait-WorkflowRun $semanticScoreAccepted
+$semanticScoreResult
 
 # Stage 3: combine rule and semantic scores into overall scores
-Invoke-RestMethod `
+$finalizeScoreAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/finalize-score/${jobId}" `
   -Headers $headers
+$finalizeScoreResult = Wait-WorkflowRun $finalizeScoreAccepted
+$finalizeScoreResult
 ```
 
-The rule stage computes skills, experience, education, and location scores, then combines active dimensions using their configured weights. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal.
+The rule stage computes skills, experience, education, and location scores, then combines only applicable dimensions using their configured weights (renormalized when a JD omits a section). Skill matching checks normalized names and thresholded embedding similarity against the full resume text; evidence spans and presence facts are saved with the score. Date intervals are merged when deriving experience so overlapping roles are not double-counted, and a stated `N+` is treated as a lower bound. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal. The tunable controls are listed in `.env.example`.
 
-The semantic stage ranks pairs using their rule score and embedding similarity. Up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` candidates meeting `SEMANTIC_REVIEW_MIN_RULE_SCORE` receive a Groq semantic review. The remaining candidates get a deterministic blend of rule score and embedding similarity instead of an LLM call. LLM failures can leave a semantic score empty, so that row will not be finalized until semantic scoring succeeds later.
+The semantic stage ranks active-candidate pairs using their rule score and embedding similarity. Up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` candidates meeting `SEMANTIC_REVIEW_MIN_RULE_SCORE` receive a Groq semantic review. The remaining candidates get a deterministic blend of rule score and embedding similarity instead of an LLM call. Candidate activity is rechecked around scoring so candidates deactivated during an in-flight call are not given new scores. LLM failures can leave a semantic score empty, so that row will not be finalized until semantic scoring succeeds later.
 
-The final stage computes:
+The final stage computes and preserves the calculated `overall_score`:
 
 ```text
 overall_score =
@@ -271,22 +349,26 @@ overall_score =
 
 The two final weights are applied directly and are not normalized by the service; configure them to sum to 1 if you expect a 0–100 weighted average.
 
-Before committing final scores, the service refreshes the job's posting status and rolls back finalization if the status changed away from `POSTED` during scoring. Ranked-candidate retrieval checks status before consulting the cache and again before returning results, so cached rankings are not served for inactive jobs. Status changes invalidate the job's cached ranking variants.
+The semantic review receives the resume text and verified skill-presence facts. The review guard checks skill claims against those facts rather than English-only negation patterns.
+
+Before committing final scores, the service refreshes the job's posting status and rolls back finalization if the status changed away from `POSTED` during scoring. Finalization and ranked retrieval include only active, non-rejected candidates. Ranked-candidate retrieval checks job status before consulting the cache and again before returning results, so cached rankings are not served for inactive jobs. Job and candidate eligibility changes invalidate affected cached ranking variants.
 
 For a one-call rule → semantic → final sequence, use the rescore endpoint:
 
 ```powershell
-Invoke-RestMethod `
+$rescoreAccepted = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/jobs/${jobId}/rescore" `
   -Headers $headers
+$rescoreResult = Wait-WorkflowRun $rescoreAccepted
+$rescoreResult
 ```
 
-This endpoint requires enough remaining Groq budget and acquires the shared workflow Redis lock. Insufficient budget returns HTTP 429; a running workflow returns HTTP 409, and unavailable lock coordination returns HTTP 503. It is often the simplest way to rescore one job after processing its new/changed data.
+This endpoint queues the rule → semantic → final sequence and requires enough remaining Groq budget. Insufficient budget returns HTTP 429. Use the returned run status to retrieve the nested `rule`, `semantic`, and `final` results. A conflicting reuse of an `Idempotency-Key` returns HTTP 409; ordinary workflow contention stays queued.
 
 ### 5. Read ranked candidates
 
-Read only candidates with a non-null finalized `overall_score`:
+Read only candidates with a non-null finalized `overall_score`. The endpoint returns that calculated score and an `effective_score`; an administrator override is used as the effective score when present:
 
 ```powershell
 $ranked = Invoke-RestMethod `
@@ -300,11 +382,11 @@ Optional query parameters:
 
 - `page` (default `1`)
 - `page_size` (default `20`)
-- `min_score` (minimum overall score)
+- `min_score` (minimum effective score)
 - `sort_by`: `overall_score`, `rule_score`, `semantic_score`, or `experience_score`
 - `sort_order`: `desc` or `asc`
 
-The response includes candidate IDs, scores, matched/missing skills, evidence, strengths/weaknesses, recommendation, score source, and override metadata. Ranked responses are cached in Redis and invalidated when final scores are recalculated.
+The response includes only active, non-rejected candidates with candidate IDs, calculated and effective scores, matched/missing skills, evidence, strengths/weaknesses, recommendation, score source, and override metadata. Ranked responses are cached in Redis and invalidated when final scores are recalculated or a related job/candidate eligibility changes.
 
 Other read endpoints:
 
@@ -334,7 +416,7 @@ Starting the API also starts one coordinated APScheduler dispatcher:
 
 | Stage | Setting | Work |
 |---|---|---|
-| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 2) | Sync candidates, then jobs. |
+| Incremental sync | `SYNC_INTERVAL_MINUTES` (default 5) | Sync candidates, then jobs. |
 | Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sync first, then process pending resumes and jobs. |
 | Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Sync and process first, then score posted jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
 
@@ -342,7 +424,7 @@ The processing schedule runs pending records and retries `PARSED_ONLY`/`FAILED` 
 
 The dispatcher checks once per minute and runs due stages in sync → processing → scoring order. A due downstream stage runs its prerequisites first, so sync or processing can run earlier than its own interval. Stage timestamps are shared in Redis, retained across application restarts, and updated after each stage attempt. If processing reports failed items, due scoring is deferred and retried at its next interval after the prerequisite processing pass. Run initial sync and first processing manually when bringing up a new database.
 
-Scheduled work and manual sync, processing, and scoring endpoints share a renewable Redis execution lock across application replicas. If another workflow holds the lock, manual requests receive HTTP 409; if Redis is unavailable or lock ownership is lost, requests fail with HTTP 503 rather than proceeding without coordination. Scheduler activity is logged with `[scheduler]` prefixes. Due workflow runs are also recorded in PostgreSQL with start/end times, status (`success`, `partial`, `failed`, or `skipped`), stage summaries, and failure details. Idle dispatcher ticks are not stored; lock-contention skips are stored. A monitoring-write failure is logged and does not prevent workflow execution.
+Long-running manual requests and due scheduled work are stored in the PostgreSQL `workflow_runs` queue. Workers claim jobs with expiring leases, retry transient failures, and use the shared renewable Redis lock to prevent overlapping execution across replicas. A busy workflow stays queued instead of causing an HTTP 409. Scheduler stage details remain in `workflow_execution_logs`; queue status and results are in `workflow_runs`.
 
 Inspect recent scheduler executions with:
 
@@ -356,6 +438,12 @@ SELECT id, started_at, details, error
 FROM workflow_execution_logs
 WHERE status = 'running'
 ORDER BY started_at;
+
+SELECT id, workflow_type, status, attempt_count, created_at,
+       started_at, completed_at, error
+FROM workflow_runs
+ORDER BY created_at DESC
+LIMIT 50;
 ```
 
 Posting status is synchronized during each initial or incremental job sync. Since reconciliation runs on the sync schedule, a MySQL status change may remain reflected in PostgreSQL until the next successful sync; the 24-hour cleanup runs as part of that job sync.
@@ -383,10 +471,12 @@ SELECT job_id, parse_status, parse_error, skills_extraction_uncertain, processed
 FROM job_processed
 WHERE job_id = 456;
 
-SELECT candidate_id, job_id, rule_score, semantic_score, overall_score, score_source
+SELECT candidate_id, job_id, rule_score, semantic_score, overall_score,
+       override_score, COALESCE(override_score, overall_score) AS effective_score,
+       score_source
 FROM candidate_job_scores
 WHERE job_id = 456
-ORDER BY overall_score DESC NULLS LAST;
+ORDER BY COALESCE(override_score, overall_score) DESC NULLS LAST;
 ```
 
 Common symptoms:
@@ -400,9 +490,10 @@ Common symptoms:
 | Resume/job is `PARSED_ONLY` | Text was stored but structured extraction failed. Inspect `parse_error`, Groq credentials/model, connectivity, and provider limits. These records remain pending for scheduled/manual retry; jobs can also be retried with `/process-job/retry-failed`. |
 | Embedding is missing although extraction succeeded | Check `EMBEDDING_MODEL_NAME`, model availability, and configured dimensions; run the appropriate embedding backfill after correcting configuration. |
 | Ranked response is empty | Confirm job and resumes are structured, run all three scoring stages or `/jobs/{job_id}/rescore`, then check for `overall_score IS NOT NULL`. |
-| Rescore returns 429 | Check the Groq daily budget. A concurrent sync/process/score workflow returns 409. |
+| Workflow remains queued | Check `workflow_runs`, Redis availability, and whether another workflow is taking a long time. Workers retry lock contention rather than dropping the request. |
+| Rescore returns 429 | Check the Groq daily budget. |
 | Redis rate limit isn't applied | Rate-limit checks fail open when Redis is unavailable; check Redis connectivity and service logs. |
-| Changed source data has old extraction | Sync does not reset processing flags; invoke the single-record processing endpoint explicitly. |
+| Changed source data has old extraction | Sync now resets processing flags and invalidates dependent scores; wait for the next processing/scoring pass or use the manual workflow endpoint. |
 
 ## Operational cautions
 
@@ -410,7 +501,7 @@ Common symptoms:
 - Batch and single-record processing use PostgreSQL claims; abandoned claims become recoverable after `PROCESSING_CLAIM_TIMEOUT_MINUTES` (default 30). Keep this timeout longer than the longest expected single-record attempt, and apply `alembic upgrade head` before deploying the claim fields.
 - `POST /process-resume/batch-parallel` parallelizes only resume fetch/extract work; it does not parallelize Groq calls.
 - Redis rate limiting is fail-open. Token-budget accounting is also best-effort; do not treat it as a hard provider quota.
-- The manual score override currently stores audit metadata but does not change `overall_score`; its route also has an incompatible pair of scopes. See [auth.md](./auth.md).
+- Manual score overrides preserve the calculated `overall_score` and set the effective ranking score. Current rankings still omit rows until a calculated score exists. See [auth.md](./auth.md) for access requirements.
 - APScheduler is process-local, but its workflow execution is coordinated across replicas through Redis. Redis must be available for background and manual sync, processing, and scoring.
 - On shutdown, the FastAPI lifespan pauses new scheduler ticks and waits for the active coordinated workflow to finish before stopping APScheduler. This can delay shutdown while a long batch is active.
 - Apply `alembic upgrade head` to create the `workflow_execution_logs` table before deploying this monitoring change.

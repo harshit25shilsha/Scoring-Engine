@@ -33,10 +33,26 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_api_keys_key_hash'), 'api_keys', ['key_hash'], unique=True)
-    op.drop_index(op.f('idx_candidate_job_unique'), table_name='candidate_job_scores')
-    op.drop_index(op.f('idx_cjs_job_overall_null'), table_name='candidate_job_scores', postgresql_where='(overall_score IS NULL)')
-    op.drop_index(op.f('idx_cjs_job_semantic_null'), table_name='candidate_job_scores', postgresql_where='(semantic_score IS NULL)')
-    op.drop_index(op.f('idx_resume_embedding_hnsw'), table_name='resume_processed', postgresql_ops={'embedding': 'vector_cosine_ops'}, postgresql_using='hnsw')
+    op.drop_index(
+        op.f('idx_candidate_job_unique'),
+        table_name='candidate_job_scores',
+        if_exists=True,
+    )
+    op.drop_index(
+        op.f('idx_cjs_job_overall_null'),
+        table_name='candidate_job_scores',
+        if_exists=True,
+    )
+    op.drop_index(
+        op.f('idx_cjs_job_semantic_null'),
+        table_name='candidate_job_scores',
+        if_exists=True,
+    )
+    op.drop_index(
+        op.f('idx_resume_embedding_hnsw'),
+        table_name='resume_processed',
+        if_exists=True,
+    )
     # ### end Alembic commands ###
 
 

@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.core.execution_lock import ExecutionLockBusy
 from app.workers import scheduler
 
 
@@ -255,22 +254,36 @@ async def test_scheduler_shutdown_waits_for_active_pipeline_before_stopping(monk
 
 
 @pytest.mark.asyncio
-async def test_lock_contention_is_recorded_as_skipped(monkeypatch):
-    _mock_scheduler_logs(monkeypatch)
-    monkeypatch.setattr(
-        scheduler,
-        "run_with_execution_lock",
-        AsyncMock(side_effect=ExecutionLockBusy("lock held")),
-    )
+async def test_due_scheduler_tick_is_queued(monkeypatch):
+    fake_redis = FakeStageRedis({
+        "workflow:last_completed:sync": "0",
+        "workflow:last_completed:processing": "0",
+        "workflow:last_completed:scoring": "0",
+    })
+    enqueue = AsyncMock()
+    monkeypatch.setattr(scheduler, "redis_client", fake_redis)
+    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
 
     await scheduler.run_scheduled_pipeline()
 
-    scheduler.record_scheduler_execution.assert_awaited_once()
-    assert (
-        scheduler.record_scheduler_execution.await_args.kwargs["status"]
-        == "skipped"
+    enqueue.assert_awaited_once_with(
+        "scheduled_pipeline",
+        {},
+        trigger_source="scheduler",
     )
-    assert (
-        scheduler.record_scheduler_execution.await_args.kwargs["details"]["reason"]
-        == "execution_lock_busy"
-    )
+
+
+@pytest.mark.asyncio
+async def test_idle_scheduler_tick_does_not_enqueue(monkeypatch):
+    fake_redis = FakeStageRedis({
+        "workflow:last_completed:sync": "999",
+        "workflow:last_completed:processing": "999",
+        "workflow:last_completed:scoring": "999",
+    })
+    enqueue = AsyncMock()
+    monkeypatch.setattr(scheduler, "redis_client", fake_redis)
+    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
+
+    await scheduler.run_scheduled_pipeline()
+
+    enqueue.assert_not_awaited()

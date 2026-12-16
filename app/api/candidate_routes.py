@@ -1,7 +1,7 @@
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models import CandidateRaw, CandidateJobScore
@@ -40,13 +40,17 @@ async def get_candidate_scores(
     if candidate is None:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
+    effective_score = func.coalesce(
+        CandidateJobScore.override_score,
+        CandidateJobScore.overall_score,
+    )
     result = await db.execute(
         select(CandidateJobScore)
         .where(
             CandidateJobScore.candidate_id == candidate_id,
             CandidateJobScore.overall_score.is_not(None),
         )
-        .order_by(CandidateJobScore.overall_score.desc())
+        .order_by(effective_score.desc())
     )
     scores = result.scalars().all()
 
@@ -57,6 +61,11 @@ async def get_candidate_scores(
             {
                 "job_id": s.job_id,
                 "overall_score": s.overall_score,
+                "effective_score": (
+                    s.override_score
+                    if s.override_score is not None
+                    else s.overall_score
+                ),
                 "rule_score": s.rule_score,
                 "semantic_score": s.semantic_score,
                 "matched_skills": json.loads(s.matched_skills or "[]"),

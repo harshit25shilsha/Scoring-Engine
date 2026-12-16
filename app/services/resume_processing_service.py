@@ -20,6 +20,7 @@ from app.services.processing_claim_service import (
     refresh_resume_claims,
     release_resume_claim,
 )
+from app.services.candidate_eligibility import is_candidate_eligible
 
 
 class ResumeProcessingService:
@@ -125,6 +126,9 @@ class ResumeProcessingService:
 
         if candidate is None:
             return {"candidate_id": candidate_id, "status": "not_found"}
+
+        if not await is_candidate_eligible(self.db, candidate_id):
+            return {"candidate_id": candidate_id, "status": "candidate_not_eligible"}
 
         if not candidate.resume_file_url or not candidate.resume_file_name:
             return {"candidate_id": candidate_id, "status": "no_resume"}

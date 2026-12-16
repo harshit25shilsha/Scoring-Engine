@@ -8,11 +8,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.config.logging import logger
-from app.database.models import CandidateJobScore, JobRaw, ResumeProcessed, JobProcessed
+from app.database.models import (
+    CandidateJobScore,
+    CandidateRaw,
+    JobRaw,
+    ResumeProcessed,
+    JobProcessed,
+)
 from app.llm.semantic_matcher import SemanticMatcher
+from app.parsers.skill_parser import as_skill_list, extract_known_skills, merge_skills
 
+from app.scoring.review_guard import reconcile_review_with_skill_facts
 from app.scoring.similarity import blend_fallback_score
 from app.services.job_eligibility import is_job_posted
+from app.services.candidate_eligibility import is_candidate_eligible
 
 class SemanticScoringService:
     def __init__(self, db: AsyncSession, matcher: Optional[SemanticMatcher] = None):
@@ -41,12 +50,18 @@ class SemanticScoringService:
             return {"job_id": job_id, "status": "job_not_ready"}
 
         job_structured = json.loads(job_processed.structured_json)
-
         result = await self.db.execute(
-            select(CandidateJobScore).where(
+            select(CandidateJobScore)
+            .join(
+                CandidateRaw,
+                CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
+            )
+            .where(
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_(None),
+                CandidateRaw.active_status.is_(True),
+                CandidateRaw.is_rejected.is_not(True),
             )
         )
         pending_scores = result.scalars().all()
@@ -80,7 +95,16 @@ class SemanticScoringService:
         resumes_map = {}
         if candidate_ids:
             res_result = await self.db.execute(
-                select(ResumeProcessed).where(ResumeProcessed.candidate_id.in_(candidate_ids))
+                select(ResumeProcessed)
+                .join(
+                    CandidateRaw,
+                    CandidateRaw.candidate_id == ResumeProcessed.candidate_id,
+                )
+                .where(
+                    ResumeProcessed.candidate_id.in_(candidate_ids),
+                    CandidateRaw.active_status.is_(True),
+                    CandidateRaw.is_rejected.is_not(True),
+                )
             )
             fetched_resumes = res_result.scalars().all()
             resumes_map = {r.candidate_id: r for r in fetched_resumes}
@@ -114,6 +138,9 @@ class SemanticScoringService:
                     )
                     await self.db.rollback()
                     continue
+                if not await is_candidate_eligible(self.db, claimed.candidate_id):
+                    await self.db.rollback()
+                    continue
 
                 try:
                     candidate_structured = json.loads(resume.structured_json)
@@ -125,12 +152,46 @@ class SemanticScoringService:
                     await self.db.rollback()
                     continue
 
+                # The rule scorer's persisted facts include lexical/semantic matches and
+                # the source span used to support each one.
+                resume_text = resume.cleaned_text or resume.resume_text or ""
+                score_evidence = json.loads(claimed.evidence or "{}")
+                skill_facts = score_evidence.get("skills", {})
+                present_skills = merge_skills(
+                    skill_facts.get("matched", []),
+                    skill_facts.get("matched_preferred", []),
+                )
+                absent_skills = merge_skills(
+                    skill_facts.get("missing", []),
+                    skill_facts.get("missing_preferred", []),
+                )
+                candidate_structured["skills"] = merge_skills(
+                    as_skill_list(candidate_structured.get("skills")),
+                    extract_known_skills(resume_text),
+                )
+                candidate_structured["resume_text"] = resume_text
+                candidate_structured["verified_job_skill_presence"] = {
+                    "present_in_resume": present_skills,
+                    "not_found_in_resume": absent_skills,
+                    "evidence_spans": skill_facts.get("evidence_spans", {}),
+                    "semantic_matches": skill_facts.get("semantic_matches", {}),
+                    "search_evidence": skill_facts.get("search_evidence", {}),
+                }
+
                 try:
                     semantic_result = await self._compare(candidate_structured, job_structured)
 
+                    strengths, weaknesses = reconcile_review_with_skill_facts(
+                        semantic_result.get("strengths"),
+                        semantic_result.get("weaknesses"),
+                        present_skills,
+                        absent_skills,
+                        semantic_result.get("skill_claims"),
+                    )
+
                     claimed.semantic_score = float(semantic_result.get("semantic_score", 0))
-                    claimed.strengths = json.dumps(semantic_result.get("strengths", []))
-                    claimed.weaknesses = json.dumps(semantic_result.get("weaknesses", []))
+                    claimed.strengths = json.dumps(strengths)
+                    claimed.weaknesses = json.dumps(weaknesses)
                     claimed.recommendation = semantic_result.get("recommendation")
                     claimed.llm_reviewed = True
                     claimed.score_source = "llm_reviewed"
@@ -146,6 +207,10 @@ class SemanticScoringService:
                     claimed.missing_skills = json.dumps(deduped_missing)
 
                     claimed.generated_at = datetime.now(timezone.utc)
+
+                    if not await is_candidate_eligible(self.db, claimed.candidate_id):
+                        await self.db.rollback()
+                        continue
 
                     await self.db.commit()
                     llm_reviewed += 1
@@ -171,8 +236,9 @@ class SemanticScoringService:
         
         for score_row in fallback_candidates:
             try:
-                similarity = score_row.embedding_similarity or 0.0
-                rule = score_row.rule_score or 0.0
+                if not await is_candidate_eligible(self.db, score_row.candidate_id):
+                    continue
+
                 score_row.semantic_score = blend_fallback_score(score_row.embedding_similarity, score_row.rule_score)
                 
                 score_row.recommendation = (

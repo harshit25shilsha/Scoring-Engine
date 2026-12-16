@@ -1,35 +1,38 @@
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Header, status
 
-from app.api.workflow_execution import run_manual_workflow
-from app.database.session import get_postgres_session
-from app.services.batch_processing_service import BatchProcessingService
-from app.services.job_processing_service import JobProcessingService
+from app.api.workflow_execution import enqueue_manual_workflow
 
 router = APIRouter(prefix="/process-job", tags=["job-processing"])
 
 
-@router.post("/batch")
+@router.post("/batch", status_code=status.HTTP_202_ACCEPTED)
 async def process_job_batch(
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = BatchProcessingService(db)
-    return await run_manual_workflow(service.process_all_jobs)
+    return await enqueue_manual_workflow(
+        "process_job_batch",
+        idempotency_key=idempotency_key,
+    )
 
 
-@router.post("/retry-failed")
+@router.post("/retry-failed", status_code=status.HTTP_202_ACCEPTED)
 async def retry_failed_jobs(
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = BatchProcessingService(db)
-    return await run_manual_workflow(service.retry_failed_job_structuring)
+    return await enqueue_manual_workflow(
+        "retry_failed_jobs",
+        idempotency_key=idempotency_key,
+    )
 
 
 
-@router.post("/{job_id}")
+@router.post("/{job_id}", status_code=status.HTTP_202_ACCEPTED)
 async def process_job(
     job_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = JobProcessingService(db)
-    return await run_manual_workflow(lambda: service.process_job(job_id))
+    return await enqueue_manual_workflow(
+        "process_job",
+        {"job_id": job_id},
+        idempotency_key=idempotency_key,
+    )

@@ -26,14 +26,20 @@ class AutoScoringService:
             LEFT JOIN (
                 SELECT job_id, COUNT(*) AS remaining
                 FROM candidate_job_scores
+                JOIN candidate_raw cr ON cr.candidate_id = candidate_job_scores.candidate_id
                 WHERE overall_score IS NULL
+                  AND cr.active_status = true
+                  AND cr.is_rejected IS NOT TRUE
                 GROUP BY job_id
             ) unscored ON unscored.job_id = jr.job_id
             LEFT JOIN (
                 SELECT jr2.job_id, COUNT(rp.candidate_id) AS missing
                 FROM jobs_raw jr2
                 CROSS JOIN resume_processed rp
+                JOIN candidate_raw cr ON cr.candidate_id = rp.candidate_id
                 WHERE rp.structured_json IS NOT NULL
+                  AND cr.active_status = true
+                  AND cr.is_rejected IS NOT TRUE
                   AND NOT EXISTS (
                       SELECT 1 FROM candidate_job_scores cjs
                       WHERE cjs.job_id = jr2.job_id AND cjs.candidate_id = rp.candidate_id

@@ -1,5 +1,7 @@
 import math
 
+from app.config import settings
+
 
 def cosine_similarity(vec_a, vec_b) -> float:
     """Returns cosine similarity in range [-1, 1]. Handles numpy arrays or plain lists."""
@@ -40,7 +42,7 @@ def blend_fallback_score(embedding_similarity: float| None, rule_score: float |N
     credit for textual/semantic closeness, but a candidate with weak
     rule-based evidence can't be rescued by generic vocabulary overlap alone.
 
-    embedding_weight ranges from 0.2 (rule_score = 0) to 0.5 (rule_score = 100).
+    The configured embedding weight varies linearly with the rule score.
     """
     
     if rule_score is None:
@@ -49,7 +51,9 @@ def blend_fallback_score(embedding_similarity: float| None, rule_score: float |N
     if embedding_similarity is None:
         return round(rule_score, 2)
     
-    embedding_weight = 0.2 + (rule_score / 100) * 0.3
+    embedding_base = settings.FALLBACK_EMBEDDING_BASE_WEIGHT
+    embedding_max = max(embedding_base, settings.FALLBACK_EMBEDDING_MAX_WEIGHT)
+    embedding_weight = embedding_base + (rule_score / 100) * (embedding_max - embedding_base)
     rule_weight = 1 - embedding_weight
 
     return round(embedding_similarity * embedding_weight + rule_score * rule_weight, 2)

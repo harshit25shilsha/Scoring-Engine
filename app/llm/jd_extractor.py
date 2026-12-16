@@ -1,5 +1,8 @@
 from app.llm.groq_client import GroqClient
-from app.parsers.skill_parser import as_skill_list, extract_known_skills, merge_skills, normalize_skill
+from app.parsers.skill_parser import (
+    as_skill_list,
+    merge_skills,
+)
 from app.parsers.text_cleaner import prepare_for_llm
 
 JD_EXTRACTION_SYSTEM_PROMPT = """You are a precise job-description requirements extraction engine. Read the entire supplied job description, including headings, tables converted to text, bullet points, and the document ending. Return ONLY one valid JSON object matching this exact schema:
@@ -43,12 +46,10 @@ class JDExtractor:
             system_prompt=JD_EXTRACTION_SYSTEM_PROMPT,
             user_content=model_input,
         )
-        known_skills = extract_known_skills(cleaned_jd)
-        preferred = as_skill_list(structured.get("preferred_skills"))
-        preferred_keys = {normalize_skill(skill) for skill in preferred}
         structured["required_skills"] = merge_skills(
-            as_skill_list(structured.get("required_skills")),
-            (skill for skill in known_skills if normalize_skill(skill) not in preferred_keys),
+            as_skill_list(structured.get("required_skills"))
         )
-        structured["preferred_skills"] = merge_skills(preferred)
+        structured["preferred_skills"] = merge_skills(
+            as_skill_list(structured.get("preferred_skills"))
+        )
         return structured

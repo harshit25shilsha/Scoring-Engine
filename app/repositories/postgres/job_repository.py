@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.logging import logger
 from app.database.models import JobRaw, JobStatusRetention
+from app.core.cache import invalidate_ranked_candidates_cache
+from app.repositories.postgres.score_invalidation import invalidate_job_scores
 from app.utils.coercion import to_bool
 
 STATUS_SYNC_BATCH_SIZE = 500
@@ -42,10 +44,14 @@ class JobRepository:
                 "jobs_posted_status": j.get("jobs_posted_status"),
                 "vendor_id": j.get("vendor_id"),
                 "sync_status": "SYNCED",
+                "jd_processed": False,
                 "last_synced_at": now,
             }
             for j in jobs
         ]
+
+        job_ids = [row["job_id"] for row in rows]
+        affected_job_ids = await invalidate_job_scores(self.db, job_ids)
 
         stmt = insert(JobRaw).values(rows)
         update_cols = {
@@ -59,6 +65,8 @@ class JobRepository:
         )
         await self.db.execute(stmt)
         await self.db.commit()
+        for job_id in affected_job_ids:
+            await invalidate_ranked_candidates_cache(job_id)
         return len(rows)
 
     async def update_posting_statuses(self, statuses: Sequence[dict]) -> list[int]:

@@ -1,13 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.workflow_execution import run_manual_workflow
+from app.api.workflow_execution import enqueue_manual_workflow
 from app.database.session import get_postgres_session
-from app.services.rule_scoring_service import RuleScoringService
-from app.services.semantic_scoring_service import SemanticScoringService
 from app.services.final_scoring_service import FinalScoringService
 
-from app.core.token_budget import get_remaining_budget,get_used_today,DAILY_TOKEN_LIMIT
+from app.core.token_budget import (
+    DAILY_TOKEN_LIMIT,
+    get_remaining_budget,
+    get_used_today,
+)
+from app.core.auth import require_scope
 
 router = APIRouter(tags=["scoring"])
 
@@ -15,46 +18,56 @@ router = APIRouter(tags=["scoring"])
 
 @router.post(
     "/generate-score/{job_id}",
+    status_code=status.HTTP_202_ACCEPTED,
     summary="Generate rule score",
-    description="Backend/system endpoint. Requires a key with scope 'read_write'. This is not available to frontend 'read' keys.",
+    description="Queues rule scoring. Requires a key with scope 'read_write'.",
+    dependencies=[Depends(require_scope("read_write"))],
 )
 async def generate_score(
     job_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = RuleScoringService(db)
-    return await run_manual_workflow(
-        lambda: service.score_job_against_all_candidates(job_id)
+    return await enqueue_manual_workflow(
+        "generate_rule_score",
+        {"job_id": job_id},
+        idempotency_key=idempotency_key,
     )
 
 
 
 @router.post(
     "/generate-semantic-score/{job_id}",
+    status_code=status.HTTP_202_ACCEPTED,
     summary="Generate semantic score",
-    description="Backend/system endpoint. Requires a key with scope 'read_write'.",
+    description="Queues semantic scoring. Requires a key with scope 'read_write'.",
+    dependencies=[Depends(require_scope("read_write"))],
 )
 async def generate_semantic_score(
     job_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = SemanticScoringService(db)
-    
-    return await run_manual_workflow(
-        lambda: service.generate_semantic_scores_for_job(job_id)
+    return await enqueue_manual_workflow(
+        "generate_semantic_score",
+        {"job_id": job_id},
+        idempotency_key=idempotency_key,
     )
 
 @router.post(
     "/finalize-score/{job_id}",
+    status_code=status.HTTP_202_ACCEPTED,
     summary="Finalize score",
-    description="Backend/system endpoint. Requires a key with scope 'read_write'.",
+    description="Queues score finalization. Requires a key with scope 'read_write'.",
+    dependencies=[Depends(require_scope("read_write"))],
 )
 async def finalize_score(
     job_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = FinalScoringService(db)
-    return await run_manual_workflow(lambda: service.finalize_scores_for_job(job_id))
+    return await enqueue_manual_workflow(
+        "finalize_score",
+        {"job_id": job_id},
+        idempotency_key=idempotency_key,
+    )
 
 
 

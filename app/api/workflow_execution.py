@@ -1,30 +1,41 @@
-from collections.abc import Awaitable, Callable
-from typing import TypeVar
-
 from fastapi import HTTPException, status
 
-from app.core.execution_lock import (
-    ExecutionLockBusy,
-    ExecutionLockLost,
-    ExecutionLockUnavailable,
-    run_with_execution_lock,
+from app.schemas.workflow_run import WorkflowRunAccepted
+from app.services.workflow_run_service import (
+    IdempotencyKeyConflict,
+    enqueue_workflow_run,
 )
 
-T = TypeVar("T")
 
+async def enqueue_manual_workflow(
+    workflow_type: str,
+    payload: dict | None = None,
+    *,
+    idempotency_key: str | None = None,
+) -> WorkflowRunAccepted:
+    if idempotency_key is not None and (
+        not idempotency_key.strip() or len(idempotency_key) > 128
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key must contain 1 to 128 non-whitespace characters.",
+        )
 
-async def run_manual_workflow(
-    operation: Callable[[], Awaitable[T] | T],
-) -> T:
     try:
-        return await run_with_execution_lock(operation)
-    except ExecutionLockBusy as exc:
+        run = await enqueue_workflow_run(
+            workflow_type,
+            payload or {},
+            idempotency_key=idempotency_key,
+        )
+    except IdempotencyKeyConflict as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Another sync, processing, or scoring workflow is already running.",
+            detail=str(exc),
         ) from exc
-    except (ExecutionLockLost, ExecutionLockUnavailable) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Workflow coordination is temporarily unavailable.",
-        ) from exc
+
+    return WorkflowRunAccepted(
+        run_id=run.id,
+        workflow_type=run.workflow_type,
+        status=run.status,
+        status_url=f"/workflow-runs/{run.id}",
+    )

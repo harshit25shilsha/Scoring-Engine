@@ -1,7 +1,7 @@
 """Add API key metadata fields
 
 Revision ID: 9d0a4ef5c9b2
-Revises: fa9eac278162
+Revises: 9c2f4b6d8a1e
 Create Date: 2026-08-21 00:00:00.000000
 
 """

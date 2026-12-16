@@ -10,19 +10,36 @@ from app.api.candidate_routes import router as candidate_router
 from app.api.score_routes import router as score_router
 from app.api.embedding_routes import router as embedding_router
 from app.api.api_key_admin_routes import router as api_key_admin_router
+from app.api.workflow_run_routes import router as workflow_run_router
 from app.config import settings
 from app.config.logging import logger
 from app.workers.scheduler import start_scheduler, shutdown_scheduler
+from app.workers.workflow_queue_worker import (
+    start_workflow_worker,
+    stop_workflow_worker,
+)
 from app.api.score_admin_routes import router as score_admin_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(f"{settings.APP_NAME} started in {settings.APP_ENV} mode")
-    start_scheduler()
+    if settings.WORKFLOW_WORKER_ENABLED:
+        start_workflow_worker()
+    else:
+        logger.info("[workflow-queue] in-process worker disabled")
+    if settings.WORKFLOW_SCHEDULER_ENABLED:
+        start_scheduler()
+    else:
+        logger.info(
+            "[scheduler] disabled; set WORKFLOW_SCHEDULER_ENABLED=true to enable"
+        )
     try:
         yield
     finally:
-        await shutdown_scheduler()
+        if settings.WORKFLOW_SCHEDULER_ENABLED:
+            await shutdown_scheduler()
+        if settings.WORKFLOW_WORKER_ENABLED:
+            await stop_workflow_worker()
 
 
 app = FastAPI(
@@ -39,6 +56,7 @@ protected_read = [Depends(require_scope("read", "read_write"))]
 
 # Backend/system APIs: read_write only.
 protected_backend = [Depends(require_scope("read_write"))]
+protected_scoring_admin = [Depends(require_scope("read_write", "key_admin"))]
 
 app.include_router(api_key_admin_router, dependencies=protected_admin)
 
@@ -50,7 +68,8 @@ app.include_router(sync_router, dependencies=protected_backend)
 app.include_router(resume_router, dependencies=protected_backend)
 app.include_router(job_router, dependencies=protected_backend)
 app.include_router(embedding_router, dependencies=protected_backend)
-app.include_router(score_admin_router, dependencies=protected_backend)
+app.include_router(score_admin_router, dependencies=protected_scoring_admin)
+app.include_router(workflow_run_router, dependencies=protected_backend)
 
 @app.get("/health")
 async def health():

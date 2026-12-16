@@ -1,34 +1,37 @@
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Header, status
 
-from app.api.workflow_execution import run_manual_workflow
-from app.database.session import get_postgres_session
-from app.services.batch_processing_service import BatchProcessingService
-from app.services.resume_processing_service import ResumeProcessingService
+from app.api.workflow_execution import enqueue_manual_workflow
 
 router = APIRouter(prefix="/process-resume", tags=["resume-processing"])
 
 
-@router.post("/batch")
+@router.post("/batch", status_code=status.HTTP_202_ACCEPTED)
 async def process_resume_batch(
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = BatchProcessingService(db)
-    return await run_manual_workflow(service.process_all_resumes)
+    return await enqueue_manual_workflow(
+        "process_resume_batch",
+        idempotency_key=idempotency_key,
+    )
 
 
-@router.post("/batch-parallel")
+@router.post("/batch-parallel", status_code=status.HTTP_202_ACCEPTED)
 async def process_resume_batch_parallel(
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = BatchProcessingService(db)
-    return await run_manual_workflow(service.process_all_resumes_parallel_fetch)
+    return await enqueue_manual_workflow(
+        "process_resume_batch_parallel",
+        idempotency_key=idempotency_key,
+    )
 
 
-@router.post("/{candidate_id}")
+@router.post("/{candidate_id}", status_code=status.HTTP_202_ACCEPTED)
 async def process_resume(
     candidate_id: int,
-    db: AsyncSession = Depends(get_postgres_session),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    service = ResumeProcessingService(db)
-    return await run_manual_workflow(lambda: service.process_candidate(candidate_id))
+    return await enqueue_manual_workflow(
+        "process_resume",
+        {"candidate_id": candidate_id},
+        idempotency_key=idempotency_key,
+    )

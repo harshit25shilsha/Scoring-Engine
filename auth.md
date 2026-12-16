@@ -79,19 +79,19 @@ Valid persisted scopes are `read`, `write`, `read_write`, and `key_admin`.
 | `/process-resume/...` | `read_write` | Single/batch resume processing. |
 | `/process-job/...` | `read_write` | Single/batch/retry job processing. |
 | `/embeddings/...` | `read_write` | Embedding backfill. |
-| `POST /generate-score/...` | `read` or `read_write` at runtime | Rule score generation. The OpenAPI description says `read_write`, but the router is mounted with the read dependency. |
-| `POST /generate-semantic-score/...` | `read` or `read_write` at runtime | Semantic/fallback score generation. The OpenAPI description says `read_write`, but the router is mounted with the read dependency. |
-| `POST /finalize-score/...` | `read` or `read_write` at runtime | Overall-score finalization. The OpenAPI description says `read_write`, but the router is mounted with the read dependency. |
+| `POST /generate-score/...` | `read_write` | Advanced rule-score stage. |
+| `POST /generate-semantic-score/...` | `read_write` | Advanced semantic/fallback-score stage. |
+| `POST /finalize-score/...` | `read_write` | Advanced overall-score finalization stage. |
 | `POST /jobs/{job_id}/rescore` | `read_write` | Full rescore cycle. |
-| `PATCH /candidate/{candidate_id}/scores/{job_id}` | `read_write` **and** `key_admin` | Manual override; currently cannot be called by any single valid key. |
+| `PATCH /candidate/{candidate_id}/scores/{job_id}` | `key_admin` | Manual override. |
 
-### Important current scope limitation
+### Scope notes
 
-`score_admin_router` is mounted in `app/main.py` with the backend-wide `require_scope("read_write")` dependency. The override endpoint additionally declares `require_admin_scope`, which requires `key_admin`. These scopes are not combined by `normalize_scope`, so a `read_write` key passes the router dependency but fails the endpoint dependency; a `key_admin` key fails the router dependency first. Consequently, the manual override endpoint currently returns 403 for every valid single key. This is an implementation limitation, not an intended permission design.
+`score_admin_router` allows either `read_write` or `key_admin` at router level. The rescore endpoint additionally requires `read_write`; score override additionally requires `key_admin`. Thus the two operations have distinct, usable permissions.
 
-Likewise, a `write`-only key is accepted by the key-creation helper but the current routers accept `read`, `read_write`, or `key_admin` as applicable; no route group uses `write` as an allowed scope. Use `read_write` for backend/system endpoints.
+The three individual score-generation endpoints are for advanced/manual stage control. Most callers should use `POST /jobs/{job_id}/rescore` to run the complete sequence. A `write`-only key is accepted by the key-creation helper but no current route group uses `write` as an allowed scope; use `read_write` for backend/system endpoints.
 
-The three `POST` scoring-generation routes are another documentation/runtime mismatch: their OpenAPI descriptions say `read_write`, but `score_router` is mounted with `protected_read`, so a `read` key can invoke them. Use a `read_write` key for testing if desired, but do not assume the runtime currently enforces the OpenAPI description.
+The scoring read endpoints still allow `read` or `read_write`; only the score-generation POST routes require `read_write`.
 
 ## Per-key rate limiting
 

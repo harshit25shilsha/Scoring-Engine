@@ -1,0 +1,178 @@
+[
+  {
+    "industry": "software",
+    "level": "junior",
+    "resume": {
+      "skills": ["HTML5", "CSS3", "JavaScript (ES2022)", "React.js", "Redux Toolkit"],
+      "text": "Built responsive interfaces with HTML5, CSS3, JavaScript (ES2022), React.js, and Redux Toolkit."
+    },
+    "jd": {
+      "required_skills": ["HTML", "CSS", "JavaScript", "React"],
+      "preferred_skills": ["Redux"]
+    },
+    "expected_present": ["HTML", "CSS", "JavaScript", "React", "Redux"],
+    "expected_missing": []
+  },
+  {
+    "industry": "software",
+    "level": "senior",
+    "resume": {
+      "skills": ["Node.js", "PostgreSQL", "REST API", "OAuth 2.0"],
+      "text": "Designed backend services using Node.js, PostgreSQL, REST APIs, and OAuth 2.0."
+    },
+    "jd": {
+      "required_skills": ["Node", "PostgreSQL", "RESTful APIs"],
+      "preferred_skills": ["OpenID Connect"]
+    },
+    "expected_present": ["Node", "PostgreSQL", "RESTful APIs"],
+    "expected_missing": ["OpenID Connect"]
+  },
+  {
+    "industry": "data analytics",
+    "level": "intermediate",
+    "resume": {
+      "skills": ["SQL", "Excel", "Power BI", "Tableau"],
+      "text": "Prepared monthly reporting in SQL and Excel, with interactive Power BI and Tableau dashboards."
+    },
+    "jd": {
+      "required_skills": ["SQL", "Excel", "Power BI"],
+      "preferred_skills": ["Tableau"]
+    },
+    "expected_present": ["SQL", "Excel", "Power BI", "Tableau"],
+    "expected_missing": []
+  },
+  {
+    "industry": "infrastructure",
+    "level": "senior",
+    "resume": {
+      "skills": ["AWS", "Kubernetes", "Terraform", "incident response"],
+      "text": "Operated AWS and Kubernetes platforms provisioned with Terraform and led incident response."
+    },
+    "jd": {
+      "required_skills": ["Amazon Web Services", "Kubernetes", "Terraform"],
+      "preferred_skills": ["Capacity planning"]
+    },
+    "expected_present": ["Amazon Web Services", "Kubernetes", "Terraform"],
+    "expected_missing": ["Capacity planning"]
+  },
+  {
+    "industry": "quality assurance",
+    "level": "junior",
+    "resume": {
+      "skills": ["Selenium", "manual testing", "test case design"],
+      "text": "Created test cases, performed manual testing, and automated browser checks with Selenium."
+    },
+    "jd": {
+      "required_skills": ["Selenium", "test case design", "exploratory testing"],
+      "preferred_skills": []
+    },
+    "expected_present": ["Selenium", "test case design"],
+    "expected_missing": ["exploratory testing"]
+  },
+  {
+    "industry": "finance",
+    "level": "senior",
+    "resume": {
+      "skills": ["financial modeling", "IFRS", "Excel", "financial reporting"],
+      "text": "Prepared IFRS financial reports and financial models using advanced Excel."
+    },
+    "jd": {
+      "required_skills": ["financial reporting", "IFRS", "Excel"],
+      "preferred_skills": ["tax planning"]
+    },
+    "expected_present": ["financial reporting", "IFRS", "Excel"],
+    "expected_missing": ["tax planning"]
+  },
+  {
+    "industry": "human resources",
+    "level": "mid-career",
+    "resume": {
+      "skills": ["recruitment", "onboarding", "Workday", "employee relations"],
+      "text": "Managed recruitment and onboarding workflows in Workday and supported employee relations."
+    },
+    "jd": {
+      "required_skills": ["recruitment", "Workday", "employee relations"],
+      "preferred_skills": ["compensation analysis"]
+    },
+    "expected_present": ["recruitment", "Workday", "employee relations"],
+    "expected_missing": ["compensation analysis"]
+  },
+  {
+    "industry": "sales",
+    "level": "mid-career",
+    "resume": {
+      "skills": ["Salesforce", "pipeline management", "negotiation", "account planning"],
+      "text": "Used Salesforce for pipeline management, account planning, and customer negotiations."
+    },
+    "jd": {
+      "required_skills": ["Salesforce", "pipeline management", "negotiation"],
+      "preferred_skills": ["channel strategy"]
+    },
+    "expected_present": ["Salesforce", "pipeline management", "negotiation"],
+    "expected_missing": ["channel strategy"]
+  },
+  {
+    "industry": "healthcare",
+    "level": "experienced",
+    "resume": {
+      "skills": ["patient assessment", "triage", "electronic health records"],
+      "text": "Performed patient assessment and triage and documented care in electronic health records."
+    },
+    "jd": {
+      "required_skills": ["patient assessment", "triage", "electronic health records"],
+      "preferred_skills": ["medication administration"]
+    },
+    "expected_present": ["patient assessment", "triage", "electronic health records"],
+    "expected_missing": ["medication administration"]
+  },
+  {
+    "industry": "design",
+    "level": "senior",
+    "resume": {
+      "skills": ["Figma", "accessibility", "usability testing", "design systems"],
+      "text": "Led usability testing and accessible design-system work in Figma."
+    },
+    "jd": {
+      "required_skills": ["Figma", "accessibility", "usability testing"],
+      "preferred_skills": ["motion design"]
+    },
+    "expected_present": ["Figma", "accessibility", "usability testing"],
+    "expected_missing": ["motion design"]
+  },
+  {
+    "industry": "operations",
+    "level": "intermediate",
+    "resume": {
+      "skills": ["Gestión de proyectos", "coordinación de partes interesadas", "presupuesto"],
+      "text": "Experiencia en gestión de proyectos, coordinación de partes interesadas y control del presupuesto."
+    },
+    "jd": {
+      "required_skills": ["Gestion de proyectos", "coordinación de partes interesadas", "presupuesto"],
+      "preferred_skills": []
+    },
+    "expected_present": ["Gestion de proyectos", "coordinación de partes interesadas", "presupuesto"],
+    "expected_missing": []
+  },
+  {
+    "industry": "general management",
+    "level": "executive",
+    "resume": {
+      "skills": ["P&L ownership", "strategic planning", "board reporting"],
+      "text": "Owned P&L, led strategic planning, and delivered quarterly board reporting."
+    },
+    "jd": {
+      "required_skills": ["P&L ownership", "strategic planning"],
+      "preferred_skills": ["merger integration"]
+    },
+    "expected_present": ["P&L ownership", "strategic planning"],
+    "expected_missing": ["merger integration"]
+  },
+  {
+    "industry": "unspecified",
+    "level": "unspecified",
+    "resume": {"skills": [], "text": "Work history was not supplied."},
+    "jd": {"required_skills": [], "preferred_skills": []},
+    "expected_present": [],
+    "expected_missing": []
+  }
+]

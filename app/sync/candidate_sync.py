@@ -25,8 +25,10 @@ class CandidateSyncService:
                 candidate_id is None
                 or "active_status" not in row
                 or "is_rejected" not in row
+                or "available_for_work" not in row
+                or "profile_completeness" not in row
             ):
-                raise ValueError("Incomplete candidate active-status snapshot")
+                raise ValueError("Incomplete candidate eligibility-status snapshot")
             if candidate_id in seen_candidate_ids:
                 raise ValueError(
                     f"Duplicate candidate_id in active-status snapshot: {candidate_id}"

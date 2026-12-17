@@ -16,7 +16,7 @@ There is no web UI in this repository. Clients integrate through the API.
 - Initial and incremental candidate/job content synchronization, full-snapshot candidate/job status reconciliation, and delayed local cleanup for non-posted jobs.
 - Resume download from S3, PDF/DOCX text extraction, LLM structuring, skill normalization, and embeddings.
 - Job-description structuring and embeddings.
-- Configurable rule-based scoring for active, non-rejected candidates and posted jobs, with full-resume skill evidence, selective evidence-checked LLM reviews, fallback scores, and ranked results.
+- Configurable rule-based scoring for eligible candidates (active, available for work, and profile complete) and posted jobs, with full-resume skill evidence, selective evidence-checked LLM reviews, fallback scores, and ranked results.
 - Persisted API keys with scopes, last-used metadata, revocation, and per-key rate limits.
 - Scheduled synchronization, processing, and scoring.
 

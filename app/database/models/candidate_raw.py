@@ -43,6 +43,15 @@ class CandidateRaw(Base, TimestampMixin):
 
     is_rejected: Mapped[bool] = mapped_column(Boolean)
 
+    # These values are nullable because the source system may not have supplied
+    # them yet.  A NULL is deliberately not eligible for scoring; see
+    # candidate_eligibility.py.
+    available_for_work: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+    profile_completeness: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+
     candidate_type: Mapped[str | None] = mapped_column(String(50))
 
     vendor_id: Mapped[int | None] = mapped_column(Integer)
@@ -67,4 +76,3 @@ class CandidateRaw(Base, TimestampMixin):
         DateTime(timezone=True),
         nullable=True,
     )
-    

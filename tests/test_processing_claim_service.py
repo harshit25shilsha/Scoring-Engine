@@ -58,7 +58,7 @@ async def test_resume_claim_is_atomic_skips_locked_rows_and_recovers_stale_claim
     assert "resume_processing_claimed_at" in sql
     assert "resume_processed IS false" in sql
     assert "candidate_raw.active_status IS true" in sql
-    assert "candidate_raw.is_rejected IS NOT true" in sql
+    assert "candidate_raw.is_rejected" not in sql
     assert "INTERVAL '1 minute'" in sql
     assert "resume_processing_owner IS NULL" in sql
     assert db.parameters == {
@@ -126,7 +126,7 @@ async def test_direct_resume_processing_skips_record_claimed_by_another_worker(m
 
 
 @pytest.mark.asyncio
-async def test_direct_resume_processing_skips_rejected_candidate(monkeypatch):
+async def test_direct_resume_processing_does_not_filter_legacy_rejection_flag(monkeypatch):
     candidate = CandidateRaw(
         candidate_id=17,
         active_status=True,
@@ -138,15 +138,15 @@ async def test_direct_resume_processing_skips_rejected_candidate(monkeypatch):
     service = ResumeProcessingService.__new__(ResumeProcessingService)
     service.db = db
     monkeypatch.setattr(
-        resume_processing_service, "is_candidate_eligible", AsyncMock(return_value=False)
+        resume_processing_service, "is_candidate_eligible", AsyncMock(return_value=True)
     )
-    acquire = AsyncMock()
+    acquire = AsyncMock(return_value=False)
     monkeypatch.setattr(resume_processing_service, "claim_resume", acquire)
 
     outcome = await service.process_candidate(17)
 
-    assert outcome["status"] == "candidate_not_eligible"
-    acquire.assert_not_awaited()
+    assert outcome["status"] == "already_processing"
+    acquire.assert_awaited_once()
 
 
 @pytest.mark.asyncio

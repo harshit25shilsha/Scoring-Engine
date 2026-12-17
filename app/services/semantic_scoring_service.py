@@ -21,7 +21,10 @@ from app.parsers.skill_parser import as_skill_list, extract_known_skills, merge_
 from app.scoring.review_guard import reconcile_review_with_skill_facts
 from app.scoring.similarity import blend_fallback_score
 from app.services.job_eligibility import is_job_posted
-from app.services.candidate_eligibility import is_candidate_eligible
+from app.services.candidate_eligibility import (
+    candidate_eligibility_conditions,
+    is_candidate_eligible,
+)
 
 class SemanticScoringService:
     def __init__(self, db: AsyncSession, matcher: Optional[SemanticMatcher] = None):
@@ -60,8 +63,7 @@ class SemanticScoringService:
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_(None),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             )
         )
         pending_scores = result.scalars().all()
@@ -102,8 +104,7 @@ class SemanticScoringService:
                 )
                 .where(
                     ResumeProcessed.candidate_id.in_(candidate_ids),
-                    CandidateRaw.active_status.is_(True),
-                    CandidateRaw.is_rejected.is_not(True),
+                    *candidate_eligibility_conditions(),
                 )
             )
             fetched_resumes = res_result.scalars().all()

@@ -9,7 +9,8 @@ CANDIDATE_COLUMNS = [
     "current_designation", "currently_working_company_name",
     "key_experience", "key_experience_in_month", "overview",
     "resume_file_name", "resume_file_url", "city", "state", "country",
-    "active_status", "is_rejected", "candidate_type", "vendor_id",
+    "active_status", "is_rejected", "available_for_work", "profile_completeness",
+    "candidate_type", "vendor_id",
     "created_at", "updated_at",
 ]
 
@@ -23,7 +24,6 @@ class CandidateRepository:
             SELECT {", ".join(CANDIDATE_COLUMNS)}
             FROM candidate
             WHERE active_status = 1
-              AND (is_rejected = 0 OR is_rejected IS NULL)
         """)
         result = await self.db.execute(query)
         return [dict(row._mapping) for row in result]
@@ -33,7 +33,6 @@ class CandidateRepository:
             SELECT {", ".join(CANDIDATE_COLUMNS)}
             FROM candidate
             WHERE active_status = 1
-              AND (is_rejected = 0 OR is_rejected IS NULL)
               AND updated_at > :since
         """)
         result = await self.db.execute(query, {"since": since})
@@ -41,7 +40,8 @@ class CandidateRepository:
 
     async def get_all_active_statuses(self) -> Sequence[dict]:
         query = text("""
-            SELECT candidate_id, active_status, is_rejected
+            SELECT candidate_id, active_status, is_rejected,
+                   available_for_work, profile_completeness
             FROM candidate
         """)
         result = await self.db.execute(query)

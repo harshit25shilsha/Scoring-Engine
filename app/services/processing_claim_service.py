@@ -11,6 +11,7 @@ from app.database.models import (
     JobRaw,
     ResumeProcessed,
 )
+from app.services.candidate_eligibility import candidate_eligibility_conditions
 
 
 class ProcessingClaimLost(Exception):
@@ -41,8 +42,7 @@ async def claim_pending_resumes(
                 ),
             ),
             CandidateRaw.resume_file_url.is_not(None),
-            CandidateRaw.active_status.is_(True),
-            CandidateRaw.is_rejected.is_not(True),
+            *candidate_eligibility_conditions(),
         ),
         owner_id,
         limit=limit,
@@ -95,8 +95,7 @@ async def claim_resume(
             (
                 CandidateRaw.candidate_id == candidate_id,
                 CandidateRaw.resume_file_url.is_not(None),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             ),
             owner_id,
             limit=1,

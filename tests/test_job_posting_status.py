@@ -258,7 +258,9 @@ async def test_automatic_selector_only_includes_posted_jobs_not_job_status():
                 CREATE TABLE candidate_raw (
                     candidate_id INTEGER PRIMARY KEY,
                     active_status BOOLEAN,
-                    is_rejected BOOLEAN
+                    is_rejected BOOLEAN,
+                    available_for_work BOOLEAN,
+                    profile_completeness TEXT
                 )
             """))
             await connection.execute(text("""
@@ -277,7 +279,7 @@ async def test_automatic_selector_only_includes_posted_jobs_not_job_status():
                 INSERT INTO resume_processed VALUES (9001, '{}')
             """))
             await connection.execute(text("""
-                INSERT INTO candidate_raw VALUES (9001, 1, 0)
+                INSERT INTO candidate_raw VALUES (9001, 1, 0, 1, 'COMPLETE')
             """))
 
         async with async_sessionmaker(engine)() as db:

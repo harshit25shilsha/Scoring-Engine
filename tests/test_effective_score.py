@@ -35,9 +35,9 @@ async def test_ranked_results_sort_and_filter_by_effective_override(monkeypatch)
     try:
         db.add(JobRaw(job_id=101, job_status=True, jobs_posted_status="POSTED"))
         db.add_all([
-            CandidateRaw(candidate_id=1, active_status=True, is_rejected=False),
-            CandidateRaw(candidate_id=2, active_status=True, is_rejected=False),
-            CandidateRaw(candidate_id=3, active_status=True, is_rejected=False),
+            CandidateRaw(candidate_id=1, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
+            CandidateRaw(candidate_id=2, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
+            CandidateRaw(candidate_id=3, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
         ])
         db.add_all([
             CandidateJobScore(
@@ -69,7 +69,7 @@ async def test_ranked_results_sort_and_filter_by_effective_override(monkeypatch)
 async def test_candidate_score_history_uses_effective_score_order():
     engine, db = await open_scoring_session()
     try:
-        db.add(CandidateRaw(candidate_id=1, active_status=True, is_rejected=False))
+        db.add(CandidateRaw(candidate_id=1, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"))
         db.add_all([
             CandidateJobScore(
                 candidate_id=1, job_id=101, overall_score=80, override_score=95
@@ -100,6 +100,8 @@ async def test_finalization_preserves_override_as_effective_score(monkeypatch):
             candidate_id=1,
             active_status=True,
             is_rejected=False,
+            available_for_work=True,
+            profile_completeness="COMPLETE",
         ))
         db.add(CandidateJobScore(
             candidate_id=1,

@@ -8,6 +8,7 @@ from app.config import settings
 from app.config.logging import logger
 from app.database.models import CandidateJobScore, CandidateRaw, JobRaw
 from app.services.job_eligibility import is_job_posted
+from app.services.candidate_eligibility import candidate_eligibility_conditions
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
 
 
@@ -49,8 +50,7 @@ class FinalScoringService:
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_not(None),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             )
         )
         scores = result.scalars().all()
@@ -156,8 +156,7 @@ class FinalScoringService:
             .where(
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.overall_score.is_not(None),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             )
         )
 

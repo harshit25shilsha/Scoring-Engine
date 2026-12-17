@@ -59,10 +59,10 @@ Candidate and job sync are separate services, both accessible as manual routes a
 
 1. `CandidateSyncService.run_initial_migration()` or `JobSyncService.run_initial_migration()` opens source MySQL and target PostgreSQL sessions.
 2. The content queries select:
-   - candidates: `active_status = 1`, excluding rejected rows (`is_rejected = 0 OR NULL`);
+   - candidates: `active_status = 1`; the legacy `is_rejected` column does not filter content sync;
    - jobs: `job_status = 1` for the existing JD content synchronization.
 3. Selected columns are mapped to PostgreSQL `CandidateRaw` or `JobRaw`. PostgreSQL uses `INSERT ... ON CONFLICT` on the source entity ID. Existing raw fields are updated; new records are inserted.
-4. Candidate sync fetches every source `candidate_id`, `active_status`, and `is_rejected`, without filtering on status or rejection. It updates both eligibility fields for matching existing `candidate_raw` rows and invalidates rankings for jobs scored against candidates whose eligibility changed. It does not insert missing candidates.
+4. Candidate sync fetches every source `candidate_id`, `active_status`, `available_for_work`, and `profile_completeness`, without filtering on status. It updates these eligibility fields for matching existing `candidate_raw` rows and invalidates rankings for jobs scored against candidates whose eligibility changed. Missing or NULL values in these three eligibility fields remain ineligible. It does not insert missing candidates.
 5. After the JD content upsert, job sync fetches every source `job_id` and `jobs_posted_status`, without filtering on `job_status`. PostgreSQL updates only `jobs_posted_status` for matching existing `jobs_raw` records, in batches. This status reconciliation does not insert missing jobs or trigger JD extraction.
 6. For each existing job whose status is not `POSTED`, `job_status_retention` records when that state was first observed. A `POSTED` status clears the timer. Changed jobs have their cached rankings invalidated.
 7. Job sync purges due records before updating `sync_metadata`. The sync result count continues to describe content rows passed to the upsert, not status-only updates or purges.
@@ -72,7 +72,7 @@ Candidate and job sync are separate services, both accessible as manual routes a
 1. The sync service reads `sync_metadata.last_sync_time`; if no timestamp exists, it uses the Unix epoch.
 2. `to_mysql_naive()` interprets naive timestamps as UTC, converts to `MYSQL_TIMEZONE`, then strips timezone information for the source query.
 3. Content synchronization selects changed candidates using the existing active/rejection filters and changed jobs using `job_status = 1 AND updated_at > :since`.
-4. Candidate rows are upserted, then candidate sync fetches a full, unfiltered candidate ID/active/rejected snapshot and updates eligibility for existing local candidates. A status-only change is reconciled even if the candidate is excluded from content sync because they are inactive or rejected.
+4. Candidate rows are upserted, then candidate sync fetches a full, unfiltered candidate ID/status/availability/completeness snapshot and updates eligibility for existing local candidates. A status-only change is reconciled even if the candidate is excluded from content sync.
 5. Job content rows are upserted. Job sync then fetches a full, unfiltered job ID/status snapshot and updates only the posting-status field for matching PostgreSQL rows.
 6. The retention cleanup runs after job reconciliation. Once a job has remained in any status other than `POSTED` for 24 hours from its first successful observation, cleanup deletes its `jobs_raw` and `job_processed` rows (including the embedding) and invalidates cached rankings. If the job returns to `POSTED` before the deadline, its timer is canceled. `candidate_job_scores` are deliberately retained for history.
 7. Each entity's saved cursor is advanced only after its content sync and status reconciliation succeed; the job cursor additionally waits for due cleanup. If a snapshot retrieval or validation fails, its status update is not applied and its cursor is not advanced. Status reconciliation does not insert missing entities.
@@ -81,7 +81,7 @@ The MySQL source schema is external to this repository. The expected table names
 
 `jobs_posted_status` is the single scoring-eligibility condition: only the exact value `POSTED` is eligible. The `job_status` filter above remains part of the existing JD content query; it is not an additional scoring condition. Posting-status reconciliation preserves historical rows and scores and does not change `jd_processed`, JD content, or embeddings.
 
-Candidate active and rejection flags are reconciled from the full MySQL snapshot during initial and incremental sync. Only active, non-rejected candidates are processed, scored, or returned in ranked results. Eligibility changes invalidate cached rankings for every job that has a score row for that candidate. This uses existing columns and requires no schema migration.
+Candidate eligibility fields are reconciled from the full MySQL snapshot during initial and incremental sync. A candidate is processed, scored, or returned in ranked results only when `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`; missing or NULL values in these three fields are ineligible. The legacy `is_rejected` column is not an eligibility filter. The two new source fields are stored in nullable `candidate_raw` columns by the `b1c4a9d8e2f0` Alembic migration. Eligibility changes invalidate cached rankings for every job that has a score row for that candidate.
 
 The retention clock starts when the new code first observes a non-`POSTED` status in a successful full snapshot; the current MySQL sync does not persist a source expiration timestamp. Thus already-expired local rows start their 24-hour grace period on their first successful reconciliation after this migration. Jobs in the grace period are not processed: batch, retry, and single-job processing all require `POSTED`. Retained `candidate_job_scores` continue to reference the old `job_id`, but the deleted local JD metadata is no longer available for joining; a reposted job with a new ID is a separate record.
 
@@ -159,7 +159,7 @@ Scoring is for a job against the set of candidates with structured resumes.
 
 ### 1. Rule score
 
-`RuleScoringService.score_job_against_all_candidates(job_id)` requires a posted raw job, a processed job with structured JSON, and an active, non-rejected candidate. Inactive and rejected candidates are excluded from resume selection and embedding similarity. For each eligible structured resume it computes:
+`RuleScoringService.score_job_against_all_candidates(job_id)` requires a posted raw job, a processed job with structured JSON, and a candidate meeting all three eligibility conditions (`active_status=true`, `available_for_work=true`, `profile_completeness=COMPLETE`). Ineligible candidates are excluded from resume selection and embedding similarity. For each eligible structured resume it computes:
 
 - **Skills:** when both lists exist, required coverage and preferred coverage are blended using the configured preferred-skill weight. An empty JD skill section returns 100 as a component value but does not activate the dimension; uncertain extraction uses `SKILL_UNCERTAIN_SCORE`.
 - **Experience:** total years are derived from dated work periods by merging overlaps; current roles end at the current month, and internships are included. A stated open-ended total is a lower bound. Unknown experience, unverified-history caps, and range penalties are controlled by settings.
@@ -172,7 +172,7 @@ Per-pair component scores, evidence, matched/missing skills, and embedding simil
 
 ### 2. Semantic score
 
-`SemanticScoringService` considers score rows for the job where the candidate is active and non-rejected, `rule_score` exists, and `semantic_score` is null. It ranks pending pairs by the mean of rule score and embedding similarity, selects up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` whose rule score meets `SEMANTIC_REVIEW_MIN_RULE_SCORE`, and sends the structured profile, full resume text, and verified skill facts to Groq for a 0–100 semantic score, strengths, weaknesses, structured skill claims, and recommendation. Candidate eligibility is rechecked before persisting semantic results.
+`SemanticScoringService` considers score rows for the job where the candidate meets all three eligibility conditions, `rule_score` exists, and `semantic_score` is null. It ranks pending pairs by the mean of rule score and embedding similarity, selects up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` whose rule score meets `SEMANTIC_REVIEW_MIN_RULE_SCORE`, and sends the structured profile, full resume text, and verified skill facts to Groq for a 0–100 semantic score, strengths, weaknesses, structured skill claims, and recommendation. Candidate eligibility is rechecked before persisting semantic results.
 
 The review guard validates statements that name job skills against structured claims and the rule scorer's present/absent facts. It does not infer a claim's polarity from English negation words; unsupported or conflicting skill statements are removed.
 
@@ -192,9 +192,9 @@ overall_score =
 
 The code does not normalize these two weights. The endpoint invalidates cached rankings for the job after committing.
 
-`GET /jobs/{job_id}/candidates` returns overall-scored rows for active, non-rejected candidates, optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. The default `overall_score` sort and `min_score` filter use the effective score: `override_score` when present, otherwise the calculated `overall_score`. Responses keep the calculated `overall_score` and expose `effective_score` separately. Unknown sort fields fall back to effective score. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
+`GET /jobs/{job_id}/candidates` returns overall-scored rows for eligible candidates, with optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. The default `overall_score` sort and `min_score` filter use the effective score: `override_score` when present, otherwise the calculated `overall_score`. Responses keep the calculated `overall_score` and expose `effective_score` separately. Unknown sort fields fall back to effective score. Results include component scores, evidence, skills, recommendation, score source, and override metadata. The complete matching set is loaded before in-memory pagination. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
 
-Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize, manual override, posting-status changes, and candidate active-status changes invalidate variants for the job.
+Redis caches ranking response variants by job, page, page size, minimum score, sort field, and sort order. Cache errors are logged and the request falls back to PostgreSQL. Rescore/finalize, manual override, posting-status changes, and any candidate eligibility change invalidate variants for the job.
 
 ### Manual score override behavior
 
@@ -202,7 +202,7 @@ Redis caches ranking response variants by job, page, page size, minimum score, s
 
 ## Automatic scoring and manual rescore
 
-`AutoScoringService` selects only jobs with `jd_processed = true`, `jobs_posted_status = 'POSTED'`, and eligible candidate pairs missing an overall score. It prioritizes jobs with the fewest remaining eligible candidate pairs and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. Rule, semantic, and final scoring services independently check the current posting status and exclude inactive or rejected candidates. Finalization refreshes the job status before commit and rolls back if the job is no longer posted. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
+`AutoScoringService` selects only jobs with `jd_processed = true`, `jobs_posted_status = 'POSTED'`, and eligible candidate pairs missing an overall score. It prioritizes jobs with the fewest remaining eligible candidate pairs and limits each cycle to `MAX_JOBS_PER_SCORING_CYCLE`. Rule, semantic, and final scoring services independently check the current posting status and all three candidate eligibility conditions. Finalization refreshes the job status before commit and rolls back if the job is no longer posted. If `DAILY_TOKEN_LIMIT` budget appears insufficient, the cycle is skipped.
 
 `POST /jobs/{job_id}/rescore` queues those same three operations for one job. It checks the Groq budget before accepting work; insufficient budget returns HTTP 429.
 
@@ -211,6 +211,8 @@ Redis caches ranking response variants by job, page, page size, minimum score, s
 Long-running sync, resume/job processing, and scoring POST endpoints insert a `workflow_runs` row and return HTTP 202 with a `run_id` and `status_url`. `GET /workflow-runs/{run_id}` reports `queued`, `running`, `succeeded`, or `failed`, plus the result/error. Clients should send a stable `Idempotency-Key` when retrying a submission; reusing a key with a different workflow or payload returns HTTP 409.
 
 The worker claims work with PostgreSQL `FOR UPDATE SKIP LOCKED` and an expiring lease. Expired leases are recoverable after a worker crash. Transient errors are retried with bounded exponential backoff; jobs that exhaust attempts are marked failed. A renewable Redis lock still limits execution to one workflow at a time across replicas, but lock contention requeues work rather than rejecting the HTTP request. Scheduled work is submitted to the same queue and coalesced while a scheduled pipeline is queued or running.
+
+Accepted workflow POSTs return `202` with a run ID; clients poll `GET /workflow-runs/{run_id}` for the terminal result/error. There is one in-process worker loop per enabled app process, and it awaits each claimed workflow before claiming the next. Therefore older or already-running scheduled/manual runs can finish before a newly queued initial sync. Scheduler due-stage timestamps persist in Redis; an overdue stage can be enqueued immediately after restart. For first-time bootstrap, disable the scheduler, complete initial sync and processing, then enable it. This does not cancel workflows that were already queued.
 
 For local development, the queue worker starts with the FastAPI lifespan, while automatic scheduling is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`. In production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate service. Enable the scheduler on one designated instance only. Apply `alembic upgrade head` before deploying this behavior. If a client receives 202, the work is durably accepted; if PostgreSQL is unavailable before enqueue, the request fails and the client should retry with the same idempotency key.
 
@@ -224,7 +226,9 @@ When `WORKFLOW_SCHEDULER_ENABLED=true`, APScheduler checks due stages every minu
 | Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sync first, then sequential resume batch followed by a job batch for posted JDs only. |
 | Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Sync and processing first, then score only posted jobs. |
 
-Intervals are measured from each stage's last completed attempt and stored in Redis. A Redis restart can reset this cadence state. A due downstream stage runs its prerequisites even when those stages are not otherwise due, so those stages may run more often than their configured intervals. The dispatcher itself has `max_instances=1`; it enqueues due pipeline work, which shares the durable queue with manual sync, processing, and scoring requests. The renewable Redis lock prevents overlapping execution across replicas; busy work stays queued and Redis coordination errors are retried by the worker.
+Intervals are measured from each stage's last successful completion and stored in Redis. Losing/resetting the Redis cadence keys resets this state. A due downstream stage runs its prerequisites even when those stages are not otherwise due, so those stages may run more often than their configured intervals. The dispatcher itself has `max_instances=1`; it enqueues due pipeline work, which shares the durable queue with manual sync, processing, and scoring requests. The renewable Redis lock prevents overlapping execution across replicas; busy work stays queued and Redis coordination errors are retried by the worker.
+
+The scheduler is periodic, not a job-posted event handler. New posted jobs are discovered by incremental sync and scored on a due scoring cycle after prerequisite processing. `POST /jobs/{job_id}/rescore` runs scoring only; it does not sync or process the job. Low-latency integrations should enqueue a composite job-posted workflow after the source application's job transaction commits.
 
 An exception in a pipeline stage stops later stages for that tick and is logged; the next dispatcher tick retries stages that have not completed. Per-record failures stay identified in batch summaries and cause due scoring to be deferred; scoring is retried at its next configured interval after the prerequisite processing pass. `PARSED_ONLY` resume and JD records remain pending for retry. Executed scheduler runs are persisted in `workflow_execution_logs` with start/completion times, overall status, stage summaries, and errors; idle dispatcher ticks are omitted. Scheduled execution does not authenticate through HTTP routes.
 
@@ -236,7 +240,7 @@ All target tables are PostgreSQL tables defined in `app/database/models/` and ma
 
 | Table | Role |
 |---|---|
-| `candidate_raw` | Source candidate fields, location/contact metadata, `active_status`, `is_rejected`, sync flags, `resume_processed`, resume claim owner/time. |
+| `candidate_raw` | Source candidate fields, location/contact metadata, `active_status`, `is_rejected`, `available_for_work`, `profile_completeness`, sync flags, `resume_processed`, resume claim owner/time. |
 | `jobs_raw` | Source job fields/description, sync flags, `jd_processed`, JD claim owner/time. |
 | `job_status_retention` | First successful local observation time for a non-`POSTED` job, used for the 24-hour purge. |
 | `sync_metadata` | Last successful sync cursor per entity (`candidate`, `job`). |

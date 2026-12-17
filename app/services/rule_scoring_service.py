@@ -34,7 +34,11 @@ from app.scoring.rule_engine import (
 )
 from app.scoring.similarity import similarity_to_percentage
 from app.services.job_eligibility import is_job_posted
-from app.services.candidate_eligibility import is_candidate_eligible
+from app.services.candidate_eligibility import (
+    candidate_eligibility_conditions,
+    candidate_eligibility_sql,
+    is_candidate_eligible,
+)
 from app.core.cache import invalidate_ranked_candidates_cache
 
 
@@ -64,8 +68,7 @@ class RuleScoringService:
             )
             .where(
                 ResumeProcessed.structured_json.is_not(None),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             )
         )
         resumes = result.scalars().all()
@@ -74,8 +77,7 @@ class RuleScoringService:
         candidates_result = await self.db.execute(
             select(CandidateRaw).where(
                 CandidateRaw.candidate_id.in_(candidate_ids),
-                CandidateRaw.active_status.is_(True),
-                CandidateRaw.is_rejected.is_not(True),
+                *candidate_eligibility_conditions(),
             )
         )
         candidates_by_id = {c.candidate_id: c for c in candidates_result.scalars().all()}
@@ -130,15 +132,14 @@ class RuleScoringService:
         # pgvector over asyncpg expects the vector as a literal string like '[0.1,0.2,...]'
         job_embedding_str = "[" + ",".join(str(float(x)) for x in job_embedding) + "]"
 
-        query = text("""
+        query = text(f"""
             SELECT rp.candidate_id,
                    1 - (rp.embedding <=> CAST(:job_embedding AS vector)) AS similarity
             FROM resume_processed rp
             JOIN candidate_raw cr ON cr.candidate_id = rp.candidate_id
             WHERE rp.structured_json IS NOT NULL
               AND rp.embedding IS NOT NULL
-              AND cr.active_status = true
-              AND cr.is_rejected IS NOT TRUE
+              AND {candidate_eligibility_sql('cr')}
         """)
         result = await self.db.execute(query, {"job_embedding": job_embedding_str})
         return {row[0]: row[1] for row in result.all()}

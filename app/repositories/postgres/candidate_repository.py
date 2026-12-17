@@ -41,6 +41,11 @@ class CandidateRepository:
                 "country": c.get("country"),
                 "active_status": to_bool(c.get("active_status")),
                 "is_rejected": to_bool(c.get("is_rejected")),
+                "available_for_work": (
+                    to_bool(c["available_for_work"])
+                    if c.get("available_for_work") is not None else None
+                ),
+                "profile_completeness": c.get("profile_completeness"),
                 "candidate_type": c.get("candidate_type"),
                 "vendor_id": c.get("vendor_id"),
                 "sync_status": "SYNCED",
@@ -57,7 +62,7 @@ class CandidateRepository:
         update_cols = {
             col: getattr(stmt.excluded, col)
             for col in rows[0].keys()
-            if col not in ("candidate_id", "active_status")
+            if col != "candidate_id"
         }
         stmt = stmt.on_conflict_do_update(
             index_elements=["candidate_id"],
@@ -83,24 +88,41 @@ class CandidateRepository:
                         CandidateRaw.candidate_id,
                         CandidateRaw.active_status,
                         CandidateRaw.is_rejected,
+                        CandidateRaw.available_for_work,
+                        CandidateRaw.profile_completeness,
                     ).where(CandidateRaw.candidate_id.in_(candidate_ids))
                 )
                 current_statuses = {
-                    row.candidate_id: (row.active_status, row.is_rejected)
+                    row.candidate_id: (
+                        row.active_status,
+                        row.is_rejected,
+                        row.available_for_work,
+                        row.profile_completeness,
+                    )
                     for row in result.all()
                 }
                 changed_rows = [
                     {
                         "candidate_id": row["candidate_id"],
                         "active_status": to_bool(row["active_status"]),
-                        "is_rejected": to_bool(row["is_rejected"]),
+                        "is_rejected": to_bool(row.get("is_rejected")),
+                        "available_for_work": (
+                            to_bool(row["available_for_work"])
+                            if row.get("available_for_work") is not None else None
+                        ),
+                        "profile_completeness": row.get("profile_completeness"),
                     }
                     for row in batch
                     if row["candidate_id"] in current_statuses
                     and current_statuses[row["candidate_id"]]
                     != (
                         to_bool(row["active_status"]),
-                        to_bool(row["is_rejected"]),
+                        to_bool(row.get("is_rejected")),
+                        (
+                            to_bool(row["available_for_work"])
+                            if row.get("available_for_work") is not None else None
+                        ),
+                        row.get("profile_completeness"),
                     )
                 ]
 
@@ -119,7 +141,9 @@ class CandidateRepository:
                     text("""
                         UPDATE candidate_raw
                         SET active_status = :active_status,
-                            is_rejected = :is_rejected
+                            is_rejected = :is_rejected,
+                            available_for_work = :available_for_work,
+                            profile_completeness = :profile_completeness
                         WHERE candidate_id = :candidate_id
                     """),
                     changed_rows,

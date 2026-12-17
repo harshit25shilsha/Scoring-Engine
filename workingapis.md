@@ -196,7 +196,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 **Inputs:** `job_id` path parameter; no request body.
 
-**Preconditions:** `jobs_raw.jobs_posted_status` must equal `POSTED`; `job_processed` must have `structured_json`. Only active, non-rejected candidates with structured resumes in `resume_processed` are eligible.
+**Preconditions:** `jobs_raw.jobs_posted_status` must equal `POSTED`; `job_processed` must have `structured_json`. Only candidates with `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`, plus structured resumes in `resume_processed`, are eligible. Missing or NULL values in these three fields are ineligible. The legacy `is_rejected` field is ignored for eligibility.
 
 **What it does:** Compares normalized required/preferred skills, dated experience evidence, education, and normalized location where those JD dimensions are present for eligible candidates. Skill checks search the full resume text and use configured fuzzy/embedding thresholds. It also reads pgvector embedding similarity and stores component scores, skill-presence facts, matched text spans, and nearest-span similarity evidence for each processable candidate/job pair.
 
@@ -218,7 +218,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 **Preconditions:** The job must have `jobs_posted_status = 'POSTED'`, structured JSON, and eligible-candidate score rows with rule scores.
 
-**What it does:** Selects pending rows for active, non-rejected candidates, ranks candidates using rule score and embedding similarity, and sends only eligible top candidates to semantic LLM review with the resume text and verified skill evidence. Candidate eligibility is rechecked before persisting results. Skill claims in the generated review are checked against the structured presence facts. Other pending rows receive a blend of rule score and embedding similarity. Results include semantic score, strengths/weaknesses, recommendation, and score source as applicable.
+**What it does:** Selects pending rows for eligible candidates, ranks candidates using rule score and embedding similarity, and sends only eligible top candidates to semantic LLM review with the resume text and verified skill evidence. Candidate eligibility is rechecked before persisting results. Skill claims in the generated review are checked against the structured presence facts. Other pending rows receive a blend of rule score and embedding similarity. Results include semantic score, strengths/weaknesses, recommendation, and score source as applicable.
 
 **Accepted response:** `202` with a workflow run ID. Its completed `result` is `job_not_ready` if the JD is not ready; otherwise it is a summary with `llm_reviewed`, `llm_failed`, and `fallback_scored`. If nothing is pending, the counts are zero.
 
@@ -282,11 +282,11 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 All sync endpoints require **Backend** access and take no request body or path/query parameters.
 
-The source repositories read content rows from MySQL, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate content sync selects active, non-rejected candidates; a full-source snapshot reconciles both eligibility flags for existing PostgreSQL rows. Job content sync selects jobs with `job_status = 1`; a full-source snapshot reconciles posting status. Status snapshots do not create missing records. Updated content resets its processing flag, invalidates dependent scores, and clears ranking caches so the next processing/scoring pass refreshes results. Non-`POSTED` jobs are tracked from their first successful status observation and purged on a later sync after 24 hours; their score rows are retained. A job is eligible only when `jobs_posted_status = 'POSTED'`, and a candidate is eligible only when active and not rejected. See [architecture.md](./architecture.md) for reconciliation and retention details.
+The source repositories read content rows from MySQL, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate content sync selects rows with `active_status = 1`; the legacy `is_rejected` field is not used as a filter. A full-source snapshot reconciles `active_status`, `available_for_work`, and `profile_completeness` for existing PostgreSQL rows. Job content sync selects jobs with `job_status = 1`; a full-source snapshot reconciles posting status. Status snapshots do not create missing records. Updated content resets its processing flag, invalidates dependent scores, and clears ranking caches so the next processing/scoring pass refreshes results. Non-`POSTED` jobs are tracked from their first successful status observation and purged on a later sync after 24 hours; their score rows are retained. A job is eligible only when `jobs_posted_status = 'POSTED'`; a candidate is eligible only when active, available for work, and profile complete. Missing or NULL values in those three fields are ineligible. See [architecture.md](./architecture.md) for reconciliation and retention details.
 
 ### `POST /sync/initial/candidates` — Initial candidate sync
 
-**Purpose:** Import active, non-rejected candidate content from MySQL into `candidate_raw`, then reconcile `active_status` and `is_rejected` from the complete source snapshot for existing local candidates.
+**Purpose:** Import active candidate content from MySQL into `candidate_raw`, then reconcile `active_status`, `available_for_work`, and `profile_completeness` from the complete source snapshot for existing local candidates.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains the sync result with `entity=candidate`, `mode=initial`, `synced_count`, and `status=success`.
 
@@ -304,7 +304,7 @@ The source repositories read content rows from MySQL, upsert them into PostgreSQ
 
 ### `POST /sync/incremental/candidates` — Incremental candidate sync
 
-**Purpose:** Import active, non-rejected candidate content whose source `updated_at` is later than the saved candidate cursor, then reconcile `active_status` and `is_rejected` from a complete source snapshot. Updated content is marked for reprocessing and rescoring.
+**Purpose:** Import active candidate content whose source `updated_at` is later than the saved candidate cursor, then reconcile all three candidate eligibility fields from a complete source snapshot. Updated content is marked for reprocessing and rescoring.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `entity=candidate`, `mode=incremental`, and the synced count.
 
@@ -332,7 +332,7 @@ The processing result described below is available as `result` on the workflow r
 
 **Inputs:** `candidate_id` path parameter; no request body.
 
-**Requirements:** Candidate must exist in PostgreSQL, be active and not rejected, and have a resume URL and filename. The filename extension must be `.pdf` or `.docx`; the object must be accessible in the configured S3 bucket.
+**Requirements:** Candidate must exist in PostgreSQL, meet all three candidate eligibility conditions, and have a resume URL and filename. The filename extension must be `.pdf` or `.docx`; the object must be accessible in the configured S3 bucket.
 
 **Processing:** Downloads the file, extracts/cleans text, checks a SHA-256 content hash, calls Groq for structured resume data including dated work history and lower-bound experience where stated, adds known-skill matches as a fast path, optionally generates an embedding, stores the result in `resume_processed`, and updates the raw candidate's `resume_processed` flag on structured/parsed-only or unchanged results.
 
@@ -469,7 +469,7 @@ The handler finds the score row, stores override value/note, the key's name, sou
 
 **Access:** Backend (`read_write`).
 
-**Purpose:** Poll a queued sync, processing, scoring, or scheduled workflow.
+**Purpose:** Poll a queued sync, processing, scoring, or scheduled workflow after its POST returned `202 Accepted`.
 
 **Response:** `run_id`, `workflow_type`, `trigger_source`, `status`, `attempt_count`, timestamps, `result`, and `error`. Status is `queued`, `running`, `succeeded`, or `failed`. The completed service response is in `result`; terminal failures include an error message.
 
@@ -497,12 +497,13 @@ For a new dataset/job, use a `read_write` key and call:
 6. `POST /finalize-score/{job_id}`.
 7. `GET /jobs/{job_id}/candidates`.
 
-Alternatively, after steps 1–3, `POST /jobs/{job_id}/rescore` runs steps 4–6. See [USAGE_GUIDE.md](./USAGE_GUIDE.md) for PowerShell examples and local run instructions.
+Alternatively, after steps 1–3, `POST /jobs/{job_id}/rescore` runs steps 4–6. This rescore route does not synchronize or process the job first. See [USAGE_GUIDE.md](./USAGE_GUIDE.md) for bootstrap, workflow polling, and local run instructions.
 
 ## Notes on API responses and implementation
 
 - Most routes do not define a custom response model, so their JSON fields follow the returned service dictionaries described above.
-- Processing and scoring APIs are synchronous work initiated by an HTTP request; large batches can take a long time and consume Groq/embedding resources.
+- Processing and scoring APIs enqueue background work; large batches can take a long time and consume Groq/embedding resources. Poll `GET /workflow-runs/{run_id}` for completion.
 - The batch processing APIs report per-row failures in their result summaries; check `logs/app.log` for details.
 - `GET /candidate/{candidate_id}` and `GET /jobs/{job_id}` return raw metadata, not full structured extraction records. Full processed content is stored in PostgreSQL tables `resume_processed` and `job_processed`.
 - Scheduler jobs invoke sync, processing, and scoring services internally. They do not call the protected HTTP endpoints and are not listed as separate API routes.
+- The scheduler is periodic, not a job-post event hook. `POST /jobs/{job_id}/rescore` does not sync or process the job first; see [USAGE_GUIDE.md](./USAGE_GUIDE.md) for first-time bootstrap and workflow polling.

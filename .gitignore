@@ -9,6 +9,7 @@ __pycache__/
 .pytest_cache/
 logs/
 document.md
+PROJECT_FLOW_AND_CURRENT_BOTTLENECKS.txt
 tests/*
 !tests/test_api_key_management.py
 !tests/test_job_posting_status.py

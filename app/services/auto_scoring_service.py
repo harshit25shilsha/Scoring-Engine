@@ -8,6 +8,7 @@ from app.database.models import JobRaw, ResumeProcessed, CandidateJobScore
 from app.services.rule_scoring_service import RuleScoringService
 from app.services.semantic_scoring_service import SemanticScoringService
 from app.services.final_scoring_service import FinalScoringService
+from app.services.candidate_eligibility import candidate_eligibility_sql
 from app.core.token_budget import has_sufficient_budget, get_remaining_budget
 
 
@@ -19,7 +20,7 @@ class AutoScoringService:
         self.final_service = FinalScoringService(db)
 
     async def find_jobs_needing_scoring(self, limit: int) -> list[int]:
-        query = text("""
+        query = text(f"""
             SELECT jr.job_id,
                    COALESCE(unscored.remaining, 0) + COALESCE(never_scored.missing, 0) AS total_remaining
             FROM jobs_raw jr
@@ -28,8 +29,7 @@ class AutoScoringService:
                 FROM candidate_job_scores
                 JOIN candidate_raw cr ON cr.candidate_id = candidate_job_scores.candidate_id
                 WHERE overall_score IS NULL
-                  AND cr.active_status = true
-                  AND cr.is_rejected IS NOT TRUE
+                  AND {candidate_eligibility_sql('cr')}
                 GROUP BY job_id
             ) unscored ON unscored.job_id = jr.job_id
             LEFT JOIN (
@@ -38,8 +38,7 @@ class AutoScoringService:
                 CROSS JOIN resume_processed rp
                 JOIN candidate_raw cr ON cr.candidate_id = rp.candidate_id
                 WHERE rp.structured_json IS NOT NULL
-                  AND cr.active_status = true
-                  AND cr.is_rejected IS NOT TRUE
+                  AND {candidate_eligibility_sql('cr')}
                   AND NOT EXISTS (
                       SELECT 1 FROM candidate_job_scores cjs
                       WHERE cjs.job_id = jr2.job_id AND cjs.candidate_id = rp.candidate_id

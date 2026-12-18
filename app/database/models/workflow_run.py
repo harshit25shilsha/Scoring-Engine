@@ -24,7 +24,7 @@ class WorkflowRun(Base):
     __tablename__ = "workflow_runs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('queued', 'running', 'succeeded', 'failed')",
+            "status IN ('queued', 'running', 'succeeded', 'partial', 'failed')",
             name="ck_workflow_runs_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_workflow_runs_attempt_count"),

@@ -1,7 +1,7 @@
 import json
 import time
 
-from groq import Groq, RateLimitError
+from groq import BadRequestError, Groq, RateLimitError
 
 from app.config import settings
 from app.config.logging import logger
@@ -14,20 +14,45 @@ class GroqClient:
     def __init__(self):
         self.client = Groq(api_key=settings.GROQ_API_KEY)
 
+    @staticmethod
+    def _is_json_validation_error(error: BadRequestError) -> bool:
+        body = error.body
+        if isinstance(body, dict):
+            details = body.get("error")
+            return isinstance(details, dict) and details.get("code") == "json_validate_failed"
+        return "json_validate_failed" in str(error)
+
+    def _create_completion(self, system_prompt: str, user_content: str):
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        try:
+            return self.client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                temperature=0,
+                response_format={"type": "json_object"},
+            )
+        except BadRequestError as error:
+            if not self._is_json_validation_error(error):
+                raise
+            logger.warning(
+                "[groq] JSON-mode validation failed; retrying once without "
+                "response_format"
+            )
+            return self.client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                temperature=0,
+            )
+
     def extract_json(self, system_prompt: str, user_content: str, max_retries: int = 3) -> dict:
         last_error = None
 
         for attempt in range(1, max_retries + 1):
             try:
-                response = self.client.chat.completions.create(
-                    model=GROQ_MODEL,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_content},
-                    ],
-                    temperature=0,
-                    response_format={"type": "json_object"},
-                )
+                response = self._create_completion(system_prompt, user_content)
 
                 # Capture real token usage from Groq's response for budget tracking
                 if hasattr(response, "usage") and response.usage:
@@ -36,11 +61,16 @@ class GroqClient:
 
                 raw = response.choices[0].message.content
 
+                if not isinstance(raw, str):
+                    raise ValueError("Groq returned an empty JSON response")
                 try:
-                    return json.loads(raw)
+                    result = json.loads(raw)
                 except json.JSONDecodeError as e:
-                    logger.error(f"[groq] invalid JSON returned: {e} | raw={raw[:300]}")
+                    logger.error(f"[groq] invalid JSON returned: {e}")
                     raise ValueError("Groq did not return valid JSON") from e
+                if not isinstance(result, dict):
+                    raise ValueError("Groq JSON response must be an object")
+                return result
 
             except RateLimitError as e:
                 last_error = e

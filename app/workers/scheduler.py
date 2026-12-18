@@ -1,13 +1,18 @@
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy import select
 
 from app.config import settings
 from app.config.logging import logger
 from app.core.redis_client import redis_client
+from app.core.execution_lock import run_with_execution_lock
+from app.observability.metrics import record_pipeline_stage
+from app.database.models import WorkflowRun
 from app.database.postgres import PostgresSessionLocal
 from app.services.auto_scoring_service import AutoScoringService
 from app.services.batch_processing_service import BatchProcessingService
@@ -30,6 +35,7 @@ _STAGE_INTERVALS = {
     "processing": settings.AUTO_PROCESSING_INTERVAL_MINUTES,
     "scoring": settings.AUTO_SCORING_INTERVAL_MINUTES,
 }
+_STAGE_RETRY_DELAY_SECONDS = 60
 
 
 async def _get_stage_completion(stage: str, now: float) -> float:
@@ -51,6 +57,12 @@ async def _mark_stage_completed(stage: str) -> None:
         f"workflow:last_completed:{stage}",
         str(await _redis_time()),
     )
+    await redis_client.delete(f"workflow:retry_after:{stage}")
+
+
+async def _mark_stage_failed(stage: str) -> None:
+    retry_at = await _redis_time() + _STAGE_RETRY_DELAY_SECONDS
+    await redis_client.set(f"workflow:retry_after:{stage}", str(retry_at))
 
 
 async def _redis_time() -> float:
@@ -60,18 +72,38 @@ async def _redis_time() -> float:
 
 async def _has_due_stages() -> bool:
     now = await _redis_time()
-    for stage, interval_minutes in _STAGE_INTERVALS.items():
-        completed_at = await _get_stage_completion(stage, now)
-        if now - completed_at >= interval_minutes * 60:
+    for stage in _STAGE_INTERVALS:
+        if await _stage_is_due(stage, now):
             return True
     return False
 
 
-def _execution_details(
-    due_stages: list[str],
-    stages: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    return {"due_stages": due_stages, "stages": stages}
+async def _stage_is_due(stage: str, now: float) -> bool:
+    retry_after = await redis_client.get(f"workflow:retry_after:{stage}")
+    if retry_after is not None:
+        try:
+            return now >= float(retry_after)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid retry timestamp for scheduler stage '{stage}'"
+            ) from exc
+
+    completed_at = await _get_stage_completion(stage, now)
+    return now - completed_at >= _STAGE_INTERVALS[stage] * 60
+
+
+async def _has_active_scheduled_sync() -> bool:
+    async with PostgresSessionLocal() as db:
+        result = await db.execute(
+            select(WorkflowRun.id)
+            .where(
+                WorkflowRun.workflow_type == _STAGE_WORKFLOW_TYPES["sync"],
+                WorkflowRun.trigger_source == "scheduler",
+                WorkflowRun.status.in_(("queued", "running")),
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
 
 
 def _processing_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -88,192 +120,250 @@ def _processing_summary(summary: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _run_pipeline_tick() -> dict[str, Any]:
-    started_at = datetime.now(timezone.utc)
-    execution_id = None
-    active_stage = None
-    stages: dict[str, dict[str, Any]] = {}
-    due_stages: list[str] = []
+async def _run_sync_stage() -> dict[str, Any]:
+    async def sync_sources():
+        candidate_count = await candidate_sync_service.run_incremental_sync()
+        job_count = await job_sync_service.run_incremental_sync()
+        return candidate_count, job_count
 
-    async def save_progress(status: str = "running", error: str | None = None):
+    candidate_count, job_count = await run_with_execution_lock(
+        sync_sources,
+        lock_name="source_sync",
+    )
+    return {
+        "status": "completed",
+        "candidates_synced": candidate_count,
+        "jobs_synced": job_count,
+    }
+
+
+async def _run_processing_stage() -> dict[str, Any]:
+    async with PostgresSessionLocal() as db:
+        batch_service = BatchProcessingService(db)
+        resume_summary = await batch_service.process_all_resumes_parallel_fetch()
+        job_summary = await batch_service.process_all_jobs()
+
+    has_failures = any(
+        summary.get("failed", 0) > 0
+        for summary in (resume_summary, job_summary)
+    )
+    return {
+        "status": "partial" if has_failures else "completed",
+        "resumes": _processing_summary(resume_summary),
+        "jobs": _processing_summary(job_summary),
+    }
+
+
+async def _run_scoring_stage() -> dict[str, Any]:
+    async with PostgresSessionLocal() as db:
+        return await AutoScoringService(db).run_scoring_cycle()
+
+
+_STAGE_RUNNERS = {
+    "sync": _run_sync_stage,
+    "processing": _run_processing_stage,
+    "scoring": _run_scoring_stage,
+}
+_STAGE_WORKFLOW_TYPES = {
+    "sync": "scheduled_sync",
+    "processing": "scheduled_processing",
+    "scoring": "scheduled_scoring",
+}
+
+
+async def _save_stage_terminal(
+    execution_id: int | None,
+    *,
+    stage: str,
+    started_at: datetime,
+    status: str,
+    result: dict[str, Any] | None = None,
+    error: str | None = None,
+) -> None:
+    details = {
+        "due_stages": [stage],
+        "stages": {
+            stage: {
+                "status": status,
+                **({"result": result} if result is not None else {}),
+            }
+        },
+    }
+    completed_at = datetime.now(timezone.utc)
+    if execution_id is None:
+        await record_scheduler_execution(
+            status=status,
+            started_at=started_at,
+            details=details,
+            error=error,
+        )
+    else:
         await update_scheduler_execution(
             execution_id,
             status=status,
-            details=_execution_details(due_stages, stages),
+            details=details,
             error=error,
-            completed_at=(
-                datetime.now(timezone.utc) if status != "running" else None
-            ),
+            completed_at=completed_at,
         )
 
-    async def save_terminal(status: str, error: str | None = None):
-        if execution_id is None:
-            await record_scheduler_execution(
-                status=status,
-                started_at=started_at,
-                details=_execution_details(due_stages, stages),
-                error=error,
+
+async def _run_scheduled_stage(stage: str) -> dict[str, Any]:
+    if stage not in _STAGE_RUNNERS:
+        raise ValueError(f"Unknown scheduled stage: {stage}")
+
+    started_at = datetime.now(timezone.utc)
+    started = time.perf_counter()
+    execution_id = await start_scheduler_execution(
+        started_at,
+        {"due_stages": [stage], "stages": {stage: {"status": "running"}}},
+    )
+    try:
+        result = await _STAGE_RUNNERS[stage]()
+        result_status = result.get("status", "completed")
+        if (
+            result_status == "completed"
+            or result_status.startswith("skipped")
+            or (stage == "processing" and result_status == "partial")
+        ):
+            await _mark_stage_completed(stage)
+            execution_status = (
+                "partial"
+                if result_status == "partial"
+                else "success"
+            )
+            metric_status = (
+                "partial"
+                if result_status == "partial"
+                else "skipped"
+                if result_status.startswith("skipped")
+                else "succeeded"
             )
         else:
-            await save_progress(status=status, error=error)
-
-    try:
-        now = await _redis_time()
-        completed = {
-            stage: await _get_stage_completion(stage, now)
-            for stage in _STAGE_INTERVALS
-        }
-        due = {
-            stage: now - completed_at >= _STAGE_INTERVALS[stage] * 60
-            for stage, completed_at in completed.items()
-        }
-        due_stages = [stage for stage, is_due in due.items() if is_due]
-        if not due_stages:
-            return {"status": "not_due", "stages": {}}
-
-        processing_due = due["processing"]
-        scoring_due = due["scoring"]
-
-        # A downstream stage always refreshes and processes its prerequisites first.
-        run_processing = processing_due or scoring_due
-        execution_id = await start_scheduler_execution(
-            started_at,
-            _execution_details(due_stages, stages),
-        )
-
-        active_stage = "sync"
-        stages[active_stage] = {"status": "running"}
-        await save_progress()
-        candidate_count = await candidate_sync_service.run_incremental_sync()
-        job_count = await job_sync_service.run_incremental_sync()
-        await _mark_stage_completed("sync")
-        stages[active_stage] = {
-            "status": "completed",
-            "candidates_synced": candidate_count,
-            "jobs_synced": job_count,
-        }
-        await save_progress()
-        logger.info(
-            f"[scheduler] incremental sync complete | "
-            f"candidates={candidate_count} jobs={job_count}"
-        )
-        active_stage = None
-
-        processing_failed_ids = {"resumes": [], "jobs": []}
-        processing_has_failures = False
-        if run_processing:
-            active_stage = "processing"
-            stages[active_stage] = {"status": "running"}
-            await save_progress()
-            async with PostgresSessionLocal() as db:
-                batch_service = BatchProcessingService(db)
-                resume_summary = await batch_service.process_all_resumes()
-                job_summary = await batch_service.process_all_jobs()
-            processing_failed_ids = {
-                "resumes": resume_summary.get("failed_ids", []),
-                "jobs": job_summary.get("failed_ids", []),
-            }
-            processing_has_failures = any(
-                summary.get("failed", 0) > 0
-                for summary in (resume_summary, job_summary)
+            await _mark_stage_failed(stage)
+            execution_status = "partial"
+            metric_status = (
+                "skipped"
+                if result_status.startswith("skipped")
+                else "partial"
             )
-            await _mark_stage_completed("processing")
-            stages[active_stage] = {
-                "status": "partial" if processing_has_failures else "completed",
-                "resumes": _processing_summary(resume_summary),
-                "jobs": _processing_summary(job_summary),
-            }
-            await save_progress()
-            logger.info(
-                f"[scheduler] auto-processing complete | "
-                f"resumes={resume_summary} jobs={job_summary}"
-            )
-            active_stage = None
-
-        if scoring_due:
-            active_stage = "scoring"
-            stages[active_stage] = {"status": "running"}
-            await save_progress()
-            if processing_has_failures:
-                result = {
-                    "status": "deferred_processing_failures",
-                    "failed_ids": processing_failed_ids,
-                }
-                stages[active_stage] = {
-                    "status": "deferred",
-                    "failed_ids": processing_failed_ids,
-                }
-                logger.warning(
-                    f"[scheduler] auto-scoring deferred until processing succeeds | "
-                    f"failed_ids={processing_failed_ids}"
-                )
-            else:
-                async with PostgresSessionLocal() as db:
-                    auto_scoring_service = AutoScoringService(db)
-                    result = await auto_scoring_service.run_scoring_cycle()
-                score_status = result.get("status", "completed")
-                stages[active_stage] = {
-                    "status": (
-                        "partial"
-                        if score_status == "partial"
-                        else "skipped"
-                        if score_status.startswith("skipped")
-                        else "completed"
-                    ),
-                    "result_status": score_status,
-                    "jobs_attempted": result.get("jobs_attempted", 0),
-                    "jobs_processed": result.get("jobs_processed", 0),
-                    "failed_job_ids": result.get("failed_job_ids", []),
-                    "skipped_job_ids": result.get("skipped_job_ids", []),
-                }
-            await _mark_stage_completed("scoring")
-            await save_progress()
-            logger.info(f"[scheduler] auto-scoring cycle complete | {result}")
-            active_stage = None
-
-        overall_status = (
-            "partial"
-            if any(
-                stage.get("status") != "completed"
-                for stage in stages.values()
-            )
-            else "success"
+        await _save_stage_terminal(
+            execution_id,
+            stage=stage,
+            started_at=started_at,
+            status=execution_status,
+            result=result,
         )
-        await save_progress(status=overall_status)
-        return {"status": overall_status, "stages": stages}
+        record_pipeline_stage(
+            stage,
+            metric_status,
+            time.perf_counter() - started,
+        )
+        logger.info(f"[scheduler] {stage} stage complete | {result}")
+        return result
     except asyncio.CancelledError:
-        if active_stage:
-            stages[active_stage] = {
-                "status": "failed",
-                "error": "cancelled during shutdown",
-            }
-        overall_status = (
-            "partial"
-            if any(stage.get("status") == "completed" for stage in stages.values())
-            else "failed"
+        await _mark_stage_failed(stage)
+        await _save_stage_terminal(
+            execution_id,
+            stage=stage,
+            started_at=started_at,
+            status="failed",
+            error="Scheduled stage was cancelled during shutdown",
         )
-        await save_terminal(
-            status=overall_status,
-            error="Scheduler workflow was cancelled during shutdown",
+        record_pipeline_stage(
+            stage,
+            "cancelled",
+            time.perf_counter() - started,
         )
-        logger.warning("[scheduler] active workflow cancelled during shutdown")
         raise
     except Exception as exc:
-        if active_stage:
-            stages[active_stage] = {
-                "status": "failed",
+        await _mark_stage_failed(stage)
+        await _save_stage_terminal(
+            execution_id,
+            stage=stage,
+            started_at=started_at,
+            status="failed",
+            error=str(exc)[:4000],
+        )
+        record_pipeline_stage(
+            stage,
+            "failed",
+            time.perf_counter() - started,
+        )
+        logger.exception(f"[scheduler] {stage} stage failed: {exc}")
+        raise
+
+
+async def _run_pipeline_tick() -> dict[str, Any]:
+    now = await _redis_time()
+    due = {
+        stage: await _stage_is_due(stage, now)
+        for stage in _STAGE_INTERVALS
+    }
+    due_stages = [stage for stage, is_due in due.items() if is_due]
+    if not due_stages:
+        return {"status": "not_due", "stages": {}}
+
+    stages: dict[str, dict[str, Any]] = {}
+    sync_blocks_downstream = False
+    if due["sync"]:
+        try:
+            run = await enqueue_workflow_run(
+                _STAGE_WORKFLOW_TYPES["sync"],
+                {},
+                trigger_source="scheduler",
+            )
+            sync_blocks_downstream = run.status in ("queued", "running")
+            stages["sync"] = {
+                "status": run.status,
+                "run_id": str(run.id),
+            }
+            logger.info(f"[scheduler] sync stage queued | run_id={run.id}")
+        except Exception as exc:
+            sync_blocks_downstream = True
+            stages["sync"] = {
+                "status": "enqueue_failed",
                 "error": str(exc)[:4000],
             }
-        overall_status = (
-            "partial"
-            if any(
-                stage.get("status") in ("completed", "partial")
-                for stage in stages.values()
+            logger.exception("[scheduler] failed to enqueue sync stage")
+    else:
+        sync_blocks_downstream = await _has_active_scheduled_sync()
+        if sync_blocks_downstream:
+            stages["sync"] = {"status": "already_running"}
+
+    for stage in ("processing", "scoring"):
+        if not due[stage]:
+            continue
+        if sync_blocks_downstream:
+            stages[stage] = {"status": "waiting_for_sync"}
+            continue
+        try:
+            run = await enqueue_workflow_run(
+                _STAGE_WORKFLOW_TYPES[stage],
+                {},
+                trigger_source="scheduler",
             )
-            else "failed"
-        )
-        await save_terminal(status=overall_status, error=str(exc)[:4000])
-        raise
+            stages[stage] = {
+                "status": run.status,
+                "run_id": str(run.id),
+            }
+            logger.info(
+                f"[scheduler] {stage} stage queued | run_id={run.id}"
+            )
+        except Exception as exc:
+            stages[stage] = {
+                "status": "enqueue_failed",
+                "error": str(exc)[:4000],
+            }
+            logger.exception(f"[scheduler] failed to enqueue {stage} stage")
+
+    status = (
+        "queued"
+        if any(stage.get("status") in ("queued", "running") for stage in stages.values())
+        else "partial"
+        if any(stage.get("status") == "enqueue_failed" for stage in stages.values())
+        else "waiting_for_sync"
+    )
+    return {"status": status, "stages": stages}
 
 
 async def run_scheduled_pipeline():
@@ -283,14 +373,9 @@ async def run_scheduled_pipeline():
     try:
         if not await _has_due_stages():
             return
-        run = await enqueue_workflow_run(
-            "scheduled_pipeline",
-            {},
-            trigger_source="scheduler",
-        )
-        logger.info(f"[scheduler] pipeline queued | run_id={run.id}")
+        await _run_pipeline_tick()
     except Exception:
-        logger.exception("[scheduler] failed to enqueue due workflow")
+        logger.exception("[scheduler] failed to dispatch due stages")
     finally:
         if current_task is not None:
             _active_pipeline_tasks.discard(current_task)
@@ -308,7 +393,7 @@ def start_scheduler():
 
     scheduler.start()
     logger.info(
-        f"[scheduler] coordinated pipeline started | "
+        f"[scheduler] independent stage dispatcher started | "
         f"sync every {settings.SYNC_INTERVAL_MINUTES} min(s), "
         f"auto-processing every {settings.AUTO_PROCESSING_INTERVAL_MINUTES} min(s), "
         f"auto-scoring every {settings.AUTO_SCORING_INTERVAL_MINUTES} min(s)"

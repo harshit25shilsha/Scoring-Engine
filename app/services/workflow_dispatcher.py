@@ -109,5 +109,14 @@ async def execute_workflow(workflow_type: str, payload: dict[str, Any]) -> Any:
         from app.workers.scheduler import _run_pipeline_tick
 
         return await _run_pipeline_tick()
+    if workflow_type in {
+        "scheduled_sync",
+        "scheduled_processing",
+        "scheduled_scoring",
+    }:
+        from app.workers.scheduler import _run_scheduled_stage
+
+        stage = workflow_type.removeprefix("scheduled_")
+        return await _run_scheduled_stage(stage)
 
     raise WorkflowPermanentlyFailed(f"Unknown workflow type: {workflow_type}")

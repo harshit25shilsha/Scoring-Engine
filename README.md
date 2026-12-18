@@ -49,6 +49,13 @@ APP_NAME=Scoring Engine
 APP_VERSION=1.0.0
 APP_ENV=development
 DEBUG=false
+WORKFLOW_WORKER_ENABLED=true
+# Enable on one designated scheduler instance only; leave false on other replicas.
+WORKFLOW_SCHEDULER_ENABLED=true
+WORKFLOW_WORKER_CONCURRENCY=3
+MAX_CONCURRENT_SCORING_JOBS=3
+WORKER_METRICS_HOST=127.0.0.1
+WORKER_METRICS_PORT=8001
 
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
@@ -79,7 +86,7 @@ SEMANTIC_REVIEW_TOP_N_PER_JOB=20
 SEMANTIC_REVIEW_MIN_RULE_SCORE=60
 
 AUTO_PROCESSING_INTERVAL_MINUTES=10
-AUTO_SCORING_INTERVAL_MINUTES=10
+AUTO_SCORING_INTERVAL_MINUTES=15
 PROCESSING_CLAIM_TIMEOUT_MINUTES=30
 MAX_JOBS_PER_SCORING_CYCLE=5
 
@@ -111,13 +118,15 @@ Start the API:
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-`/health` is public. All other routes require the `X-API-Key` header and a key with a suitable scope. See [auth.md](./auth.md) for the exact route groups and an important current scope-composition limitation.
+`/health` and `/ready` are public. Other routes, including `/metrics`, require the `X-API-Key` header and a key with a suitable scope. See [auth.md](./auth.md) for the exact route groups and an important current scope-composition limitation.
 
 ## API route groups
 
 | Route(s) | Purpose |
 |---|---|
 | `GET /health` | Public liveness response. |
+| `GET /ready` | Public readiness response; returns `503` unless PostgreSQL, MySQL, and Redis respond. |
+| `GET /metrics` | Prometheus metrics for this API process; requires `read_write` scope. |
 | `POST /sync/initial/{candidates,jobs,all}` | Queue an initial import from MySQL; returns `202` and a run ID. |
 | `POST /sync/incremental/{candidates,jobs,all}` | Queue an incremental source import; returns `202` and a run ID. |
 | `POST /process-resume/{candidate_id}` | Queue processing for one resume; returns `202` and a run ID. |
@@ -129,7 +138,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 | `POST /generate-score/{job_id}` | Queue rule scoring for a job and structured resumes. |
 | `POST /generate-semantic-score/{job_id}` | Queue semantic review and fallback scoring. |
 | `POST /finalize-score/{job_id}` | Queue final score calculation. |
-| `GET /workflow-runs/{run_id}` | Read queued/running/succeeded/failed status and the result or error. |
+| `GET /workflow-runs/{run_id}` | Read queued/running/succeeded/partial/failed status and the result or error. |
 | `GET /jobs/{job_id}/candidates` | Read ranked candidates with pagination/filter/sort parameters. |
 | `GET /candidate/{candidate_id}` and `/candidate/{candidate_id}/scores` | Read candidate details and score history. |
 | `GET /jobs/{job_id}` | Read job details. |
@@ -155,7 +164,7 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 
 | Path | Responsibility |
 |---|---|
-| `app/main.py` | FastAPI app, router registration, route-group auth dependencies, queue/scheduler lifecycle, health endpoint. |
+| `app/main.py` | FastAPI app, router registration, auth dependencies, queue/scheduler lifecycle, health/readiness and API metrics endpoints. |
 | `app/api/` | HTTP endpoints and request/response wiring. |
 | `app/config/` | Pydantic settings and Loguru logging. |
 | `app/core/` | API-key lifecycle/auth, Redis clients, rate limiting, workflow locking, caching, token accounting. |
@@ -168,6 +177,7 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 | `app/embeddings/` | Sentence-Transformers embedding generation. |
 | `app/scoring/` | Rule scoring, skill matching, and similarity calculations. |
 | `app/workers/` | Durable workflow queue worker and APScheduler dispatcher. |
+| `app/observability/` | Prometheus metrics registry and instrumentation helpers. |
 | `alembic/` | PostgreSQL schema migration history. |
 | `scripts/` | Bootstrap API key and score-validation utilities. |
 | `tests/` | Automated unit/integration tests. |
@@ -178,8 +188,9 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 - Resume files are downloaded and parsed by the workflow worker. Only PDF and DOCX are accepted.
 - Groq calls are external and can be rate-limited; batch flows insert `GROQ_BATCH_DELAY_SECONDS` pauses.
 - Manual sync, resume/job processing, and scoring POSTs return `202 Accepted` with a `run_id`; poll `GET /workflow-runs/{run_id}` for the result. Send a stable, unique `Idempotency-Key` when retrying a submission.
-- Workflow runs are persisted in PostgreSQL. App workers claim them with expiring leases and retry transient failures; the Redis lock still ensures only one workflow executes at a time across replicas. Scheduler work is enqueued into the same queue.
-- For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development.
+- Workflow runs are persisted in PostgreSQL. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim runs with expiring leases and retry transient failures. Redis locks are scoped to synchronization, individual resume/job processing, or individual scoring jobs so independent work can proceed concurrently.
+- For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development. The standalone worker exposes Prometheus metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT`; keep the default loopback binding unless the endpoint is secured for your deployment.
+- `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process; start at `3` and tune from load and Groq rate-limit measurements. Metrics use bounded labels and include workflow outcomes/durations, queue depth, sync freshness/changed rows, scoring jobs, rule-score writes, and cache invalidations. Establish SLO thresholds from production baselines.
 - Automatic sync/processing/scoring is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`; keep it enabled on one designated instance only.
 - Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `alembic upgrade head` before deploying this queue change.
 - A manual `override_score` preserves calculated `overall_score` and becomes `effective_score` for ranking and minimum-score filtering once finalization has completed.

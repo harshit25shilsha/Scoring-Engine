@@ -1,6 +1,7 @@
+from datetime import datetime, timedelta, timezone
 from collections.abc import Sequence
 
-from sqlalchemy import ColumnElement, exists, func, or_, select, text, update
+from sqlalchemy import and_, ColumnElement, exists, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 
@@ -13,9 +14,46 @@ from app.database.models import (
 )
 from app.services.candidate_eligibility import candidate_eligibility_conditions
 
+PROCESSING_RETRY_DELAY_MINUTES = 30
+_RETRYABLE_PARSE_STATUSES = ("PARSED_ONLY", "FAILED")
+
 
 class ProcessingClaimLost(Exception):
     """Raised when a worker attempts to finish work it no longer owns."""
+
+
+def _pending_or_retry_due(
+    raw_processed: InstrumentedAttribute[bool],
+    raw_id: InstrumentedAttribute[int],
+    processed_model: type[ResumeProcessed] | type[JobProcessed],
+    processed_id: InstrumentedAttribute[int],
+) -> ColumnElement[bool]:
+    retry_before = datetime.now(timezone.utc) - timedelta(
+        minutes=PROCESSING_RETRY_DELAY_MINUTES
+    )
+    matching_failure = (
+        processed_id == raw_id,
+        processed_model.parse_status.in_(_RETRYABLE_PARSE_STATUSES),
+    )
+    recent_failure = exists(
+        select(processed_id).where(
+            *matching_failure,
+            processed_model.processed_at > retry_before,
+        )
+    )
+    retry_due = exists(
+        select(processed_id).where(
+            *matching_failure,
+            or_(
+                processed_model.processed_at.is_(None),
+                processed_model.processed_at <= retry_before,
+            ),
+        )
+    )
+    return or_(
+        and_(raw_processed.is_(False), ~recent_failure),
+        retry_due,
+    )
 
 
 async def claim_pending_resumes(
@@ -32,14 +70,11 @@ async def claim_pending_resumes(
         CandidateRaw.resume_processing_owner,
         CandidateRaw.resume_processing_claimed_at,
         (
-            or_(
-                CandidateRaw.resume_processed.is_(False),
-                exists(
-                    select(ResumeProcessed.candidate_id).where(
-                        ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
-                        ResumeProcessed.parse_status.in_(("PARSED_ONLY", "FAILED")),
-                    )
-                ),
+            _pending_or_retry_due(
+                CandidateRaw.resume_processed,
+                CandidateRaw.candidate_id,
+                ResumeProcessed,
+                ResumeProcessed.candidate_id,
             ),
             CandidateRaw.resume_file_url.is_not(None),
             *candidate_eligibility_conditions(),
@@ -64,16 +99,14 @@ async def claim_pending_jobs(
         JobRaw.jd_processing_owner,
         JobRaw.jd_processing_claimed_at,
         (
-            or_(
-                JobRaw.jd_processed.is_(False),
-                exists(
-                    select(JobProcessed.job_id).where(
-                        JobProcessed.job_id == JobRaw.job_id,
-                        JobProcessed.parse_status.in_(("PARSED_ONLY", "FAILED")),
-                    )
-                ),
+            _pending_or_retry_due(
+                JobRaw.jd_processed,
+                JobRaw.job_id,
+                JobProcessed,
+                JobProcessed.job_id,
             ),
             JobRaw.job_description.is_not(None),
+            JobRaw.job_status.is_(True),
             JobRaw.jobs_posted_status == "POSTED",
         ),
         owner_id,
@@ -113,18 +146,16 @@ async def claim_job(
     conditions = [
         JobRaw.job_id == job_id,
         JobRaw.job_description.is_not(None),
+        JobRaw.job_status.is_(True),
         JobRaw.jobs_posted_status == "POSTED",
     ]
     if pending_only:
         conditions.append(
-            or_(
-                JobRaw.jd_processed.is_(False),
-                exists(
-                    select(JobProcessed.job_id).where(
-                        JobProcessed.job_id == JobRaw.job_id,
-                        JobProcessed.parse_status.in_(("PARSED_ONLY", "FAILED")),
-                    )
-                ),
+            _pending_or_retry_due(
+                JobRaw.jd_processed,
+                JobRaw.job_id,
+                JobProcessed,
+                JobProcessed.job_id,
             )
         )
     return bool(

@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.logging import logger
@@ -29,7 +29,10 @@ class JobRetentionService:
                     )
                     .where(
                         JobStatusRetention.non_posted_since <= cutoff,
-                        JobRaw.jobs_posted_status.is_distinct_from("POSTED"),
+                        or_(
+                            JobRaw.job_status.is_(False),
+                            JobRaw.jobs_posted_status.is_distinct_from("POSTED"),
+                        ),
                     )
                     .order_by(JobStatusRetention.non_posted_since)
                     .limit(PURGE_BATCH_SIZE)
@@ -53,7 +56,10 @@ class JobRetentionService:
                     delete(JobRaw)
                     .where(
                         JobRaw.job_id.in_(job_ids),
-                        JobRaw.jobs_posted_status.is_distinct_from("POSTED"),
+                        or_(
+                            JobRaw.job_status.is_(False),
+                            JobRaw.jobs_posted_status.is_distinct_from("POSTED"),
+                        ),
                     )
                 )
                 await self.db.commit()

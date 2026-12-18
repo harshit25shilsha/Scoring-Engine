@@ -7,9 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.config.logging import logger
 from app.database.models import CandidateRaw, JobRaw
+from app.parsers.resume_parser import UnsupportedResumeFormat
 from app.services.resume_processing_service import ResumeProcessingService
 from app.services.job_processing_service import JobProcessingService
 from app.services.job_eligibility import is_job_posted
+from app.services.s3_service import S3ObjectNotFoundError
 from app.services.processing_claim_service import (
     claim_pending_jobs,
     claim_pending_resumes,
@@ -153,7 +155,7 @@ class BatchProcessingService:
                         return {
                             "candidate_id": candidate.candidate_id,
                             "fetched": None,
-                            "error": str(e),
+                            "error": e,
                         }
 
             fetch_results = await asyncio.gather(
@@ -170,12 +172,38 @@ class BatchProcessingService:
 
                 try:
                     if item["error"]:
-                        failed.append(
-                            {"candidate_id": candidate_id, "reason": item["error"]}
-                        )
+                        error = item["error"]
+                        if isinstance(error, S3ObjectNotFoundError):
+                            outcome = await self.resume_service.record_source_missing(
+                                candidate_id,
+                                owner_id,
+                                error,
+                            )
+                        elif isinstance(error, UnsupportedResumeFormat):
+                            outcome = (
+                                await self.resume_service.record_unsupported_format(
+                                    candidate_id,
+                                    owner_id,
+                                    error,
+                                )
+                            )
+                        else:
+                            outcome = (
+                                await self.resume_service.record_processing_failure(
+                                    candidate_id,
+                                    owner_id,
+                                    error,
+                                )
+                            )
+
+                        if outcome["status"] == "claim_lost":
+                            reason = "claim_lost"
+                        else:
+                            reason = str(error)
+                        failed.append({"candidate_id": candidate_id, "reason": reason})
                         logger.error(
                             f"[batch-parallel] candidate={candidate_id} "
-                            f"fetch failed: {item['error']}"
+                            f"fetch failed: {error}"
                         )
                     else:
                         fetched = item["fetched"]
@@ -297,6 +325,7 @@ class BatchProcessingService:
             .join(JobRaw, JobRaw.job_id == JobProcessed.job_id)
             .where(
                 JobProcessed.parse_status == "PARSED_ONLY",
+                JobRaw.job_status.is_(True),
                 JobRaw.jobs_posted_status == "POSTED",
             )
         )
@@ -328,8 +357,14 @@ class BatchProcessingService:
                     )
                     continue
 
-                structured = self.job_service.extractor.extract(row.cleaned_jd)
-                embedding_vector = self.job_service.embedder.generate(row.cleaned_jd)
+                structured = await asyncio.to_thread(
+                    self.job_service.extractor.extract,
+                    row.cleaned_jd,
+                )
+                embedding_vector = await asyncio.to_thread(
+                    self.job_service.embedder.generate,
+                    row.cleaned_jd,
+                )
 
                 if not await is_job_posted(self.db, row.job_id):
                     logger.info(

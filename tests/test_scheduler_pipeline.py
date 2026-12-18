@@ -1,8 +1,10 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from app.services import workflow_dispatcher
 from app.workers import scheduler
 
 
@@ -22,6 +24,11 @@ def _mock_scheduler_logs(monkeypatch):
         "record_scheduler_execution",
         AsyncMock(),
     )
+    monkeypatch.setattr(
+        scheduler,
+        "record_pipeline_stage",
+        lambda *args: None,
+    )
 
 
 class FakeStageRedis:
@@ -40,181 +47,231 @@ class FakeStageRedis:
         self.values[key] = value
         return True
 
+    async def delete(self, key):
+        return int(self.values.pop(key, None) is not None)
+
+
+def _queued_run(workflow_type):
+    return SimpleNamespace(
+        id=f"run-{workflow_type}",
+        workflow_type=workflow_type,
+        status="queued",
+    )
+
 
 @pytest.mark.asyncio
-async def test_due_scoring_runs_sync_processing_and_scoring_in_order(monkeypatch):
-    events = []
+async def test_due_sync_is_queued_before_downstream_stages(monkeypatch):
+    redis = FakeStageRedis({
+        "workflow:last_completed:sync": "0",
+        "workflow:last_completed:processing": "0",
+        "workflow:last_completed:scoring": "0",
+    })
+    enqueue = AsyncMock(side_effect=lambda workflow_type, *_args, **_kwargs: (
+        _queued_run(workflow_type)
+    ))
+    monkeypatch.setattr(scheduler, "redis_client", redis)
+    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
+
+    result = await scheduler._run_pipeline_tick()
+
+    enqueue.assert_awaited_once_with(
+        "scheduled_sync",
+        {},
+        trigger_source="scheduler",
+    )
+    assert result["stages"]["sync"]["status"] == "queued"
+    assert result["stages"]["processing"]["status"] == "waiting_for_sync"
+    assert result["stages"]["scoring"]["status"] == "waiting_for_sync"
+
+
+@pytest.mark.asyncio
+async def test_processing_and_scoring_are_queued_independently(monkeypatch):
+    redis = FakeStageRedis({
+        "workflow:last_completed:sync": "999",
+        "workflow:last_completed:processing": "0",
+        "workflow:last_completed:scoring": "0",
+    })
+    enqueue = AsyncMock(side_effect=lambda workflow_type, *_args, **_kwargs: (
+        _queued_run(workflow_type)
+    ))
+    monkeypatch.setattr(scheduler, "redis_client", redis)
+    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
+    monkeypatch.setattr(
+        scheduler,
+        "_has_active_scheduled_sync",
+        AsyncMock(return_value=False),
+    )
+
+    result = await scheduler._run_pipeline_tick()
+
+    assert [
+        call.args[0]
+        for call in enqueue.await_args_list
+    ] == ["scheduled_processing", "scheduled_scoring"]
+    assert result["stages"]["processing"]["status"] == "queued"
+    assert result["stages"]["scoring"]["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_active_sync_defers_due_processing_and_scoring(monkeypatch):
+    redis = FakeStageRedis({
+        "workflow:last_completed:sync": "999",
+        "workflow:last_completed:processing": "0",
+        "workflow:last_completed:scoring": "0",
+    })
+    enqueue = AsyncMock()
+    monkeypatch.setattr(scheduler, "redis_client", redis)
+    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
+    monkeypatch.setattr(
+        scheduler,
+        "_has_active_scheduled_sync",
+        AsyncMock(return_value=True),
+    )
+
+    result = await scheduler._run_pipeline_tick()
+
+    enqueue.assert_not_awaited()
+    assert result["status"] == "waiting_for_sync"
+    assert result["stages"]["processing"]["status"] == "waiting_for_sync"
+    assert result["stages"]["scoring"]["status"] == "waiting_for_sync"
+
+
+def test_scheduler_intervals_remain_configured():
+    assert scheduler._STAGE_INTERVALS == {
+        "sync": 5,
+        "processing": 10,
+        "scoring": 15,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workflow_type", "stage"),
+    [
+        ("scheduled_sync", "sync"),
+        ("scheduled_processing", "processing"),
+        ("scheduled_scoring", "scoring"),
+    ],
+)
+async def test_scheduled_workflow_dispatches_its_stage(
+    monkeypatch, workflow_type, stage
+):
+    execute_stage = AsyncMock(return_value={"status": "completed"})
+    monkeypatch.setattr(scheduler, "_run_scheduled_stage", execute_stage)
+
+    result = await workflow_dispatcher.execute_workflow(workflow_type, {})
+
+    assert result == {"status": "completed"}
+    execute_stage.assert_awaited_once_with(stage)
+
+
+@pytest.mark.asyncio
+async def test_scoring_starts_while_processing_is_still_running(monkeypatch):
     _mock_scheduler_logs(monkeypatch)
-
-    class FakeSyncService:
-        async def run_incremental_sync(self):
-            events.append("candidate_sync")
-            return 1
-
-    class FakeJobSyncService:
-        async def run_incremental_sync(self):
-            events.append("job_sync")
-            return 2
-
-    class FakeBatchService:
-        def __init__(self, db):
-            pass
-
-        async def process_all_resumes(self):
-            events.append("resume_processing")
-            return {"failed": 0}
-
-        async def process_all_jobs(self):
-            events.append("job_processing")
-            return {"failed": 0}
-
-    class FakeScoringService:
-        def __init__(self, db):
-            pass
-
-        async def run_scoring_cycle(self):
-            events.append("scoring")
-            return {"status": "completed"}
-
-    class FakeSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
-            return False
-
-    monkeypatch.setattr(scheduler, "candidate_sync_service", FakeSyncService())
-    monkeypatch.setattr(scheduler, "job_sync_service", FakeJobSyncService())
-    monkeypatch.setattr(scheduler, "BatchProcessingService", FakeBatchService)
-    monkeypatch.setattr(scheduler, "AutoScoringService", FakeScoringService)
-    monkeypatch.setattr(scheduler, "PostgresSessionLocal", FakeSession)
     monkeypatch.setattr(
         scheduler,
         "redis_client",
         FakeStageRedis({
-            "workflow:last_completed:sync": "0",
             "workflow:last_completed:processing": "0",
             "workflow:last_completed:scoring": "0",
         }),
     )
 
-    await scheduler._run_pipeline_tick()
+    processing_started = asyncio.Event()
+    finish_processing = asyncio.Event()
+    scoring_started = asyncio.Event()
 
-    assert events == [
-        "candidate_sync",
-        "job_sync",
-        "resume_processing",
-        "job_processing",
-        "scoring",
-    ]
-    assert scheduler.update_scheduler_execution.await_args.kwargs["status"] == "success"
+    async def process_stage():
+        processing_started.set()
+        await finish_processing.wait()
+        return {"status": "completed", "succeeded": 1}
+
+    async def score_stage():
+        await processing_started.wait()
+        scoring_started.set()
+        return {"status": "completed", "jobs_processed": 1}
+
+    monkeypatch.setitem(scheduler._STAGE_RUNNERS, "processing", process_stage)
+    monkeypatch.setitem(scheduler._STAGE_RUNNERS, "scoring", score_stage)
+
+    processing_task = asyncio.create_task(
+        scheduler._run_scheduled_stage("processing")
+    )
+    scoring_task = None
+    try:
+        await asyncio.wait_for(processing_started.wait(), timeout=5)
+        scoring_task = asyncio.create_task(
+            scheduler._run_scheduled_stage("scoring")
+        )
+        await asyncio.wait_for(scoring_started.wait(), timeout=5)
+        assert not processing_task.done()
+    finally:
+        finish_processing.set()
+        tasks = [processing_task]
+        if scoring_task is not None:
+            tasks.append(scoring_task)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-async def test_sync_tick_does_not_run_processing_or_scoring_when_not_due(monkeypatch):
-    events = []
+async def test_partial_processing_waits_for_next_interval_without_affecting_scoring(
+    monkeypatch,
+):
     _mock_scheduler_logs(monkeypatch)
+    redis = FakeStageRedis({})
+    monkeypatch.setattr(scheduler, "redis_client", redis)
 
-    class FakeSyncService:
-        async def run_incremental_sync(self):
-            events.append("candidate_sync")
-            return 1
+    async def partial_processing():
+        return {"status": "partial", "resumes": {"failed": 1}}
 
-    class FakeJobSyncService:
-        async def run_incremental_sync(self):
-            events.append("job_sync")
-            return 2
+    async def scoring():
+        return {"status": "completed", "jobs_processed": 1}
 
-    monkeypatch.setattr(scheduler, "candidate_sync_service", FakeSyncService())
-    monkeypatch.setattr(scheduler, "job_sync_service", FakeJobSyncService())
-    monkeypatch.setattr(
-        scheduler,
-        "redis_client",
-        FakeStageRedis({
-            "workflow:last_completed:sync": "0",
-            "workflow:last_completed:processing": "999",
-            "workflow:last_completed:scoring": "999",
-        }),
+    monkeypatch.setitem(scheduler._STAGE_RUNNERS, "processing", partial_processing)
+    monkeypatch.setitem(scheduler._STAGE_RUNNERS, "scoring", scoring)
+
+    processing_result, scoring_result = await asyncio.gather(
+        scheduler._run_scheduled_stage("processing"),
+        scheduler._run_scheduled_stage("scoring"),
     )
 
-    await scheduler._run_pipeline_tick()
-    await scheduler._run_pipeline_tick()
-
-    assert events == ["candidate_sync", "job_sync"]
+    assert processing_result["status"] == "partial"
+    assert scoring_result["status"] == "completed"
+    assert "workflow:retry_after:processing" not in redis.values
+    assert redis.values["workflow:last_completed:processing"] == "1000.0"
+    assert redis.values["workflow:last_completed:scoring"] == "1000.0"
 
 
 @pytest.mark.asyncio
-async def test_scoring_is_deferred_when_processing_reports_failures(monkeypatch):
-    events = []
-    _mock_scheduler_logs(monkeypatch)
-    stage_redis = FakeStageRedis({
+async def test_due_stages_wait_until_retry_delay_expires(monkeypatch):
+    redis = FakeStageRedis({
         "workflow:last_completed:sync": "0",
         "workflow:last_completed:processing": "0",
         "workflow:last_completed:scoring": "0",
+        "workflow:retry_after:sync": "1060",
+        "workflow:retry_after:processing": "1060",
+        "workflow:retry_after:scoring": "1060",
     })
+    monkeypatch.setattr(scheduler, "redis_client", redis)
 
-    class FakeSyncService:
-        async def run_incremental_sync(self):
-            events.append("candidate_sync")
-            return 0
-
-    class FakeJobSyncService:
-        async def run_incremental_sync(self):
-            events.append("job_sync")
-            return 0
-
-    class FakeBatchService:
-        def __init__(self, db):
-            pass
-
-        async def process_all_resumes(self):
-            events.append("resume_processing")
-            return {"failed": 1, "failed_ids": [71]}
-
-        async def process_all_jobs(self):
-            events.append("job_processing")
-            return {"failed": 0, "failed_ids": []}
-
-    class FakeScoringService:
-        def __init__(self, db):
-            pass
-
-        async def run_scoring_cycle(self):
-            events.append("scoring")
-            return {"status": "completed"}
-
-    class FakeSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc_value, traceback):
-            return False
-
-    monkeypatch.setattr(scheduler, "candidate_sync_service", FakeSyncService())
-    monkeypatch.setattr(scheduler, "job_sync_service", FakeJobSyncService())
-    monkeypatch.setattr(scheduler, "BatchProcessingService", FakeBatchService)
-    monkeypatch.setattr(scheduler, "AutoScoringService", FakeScoringService)
-    monkeypatch.setattr(scheduler, "PostgresSessionLocal", FakeSession)
-    monkeypatch.setattr(scheduler, "redis_client", stage_redis)
-
-    await scheduler._run_pipeline_tick()
-
-    assert events == [
-        "candidate_sync",
-        "job_sync",
-        "resume_processing",
-        "job_processing",
-    ]
-    assert stage_redis.values["workflow:last_completed:scoring"] == "1000.0"
-    final_update = scheduler.update_scheduler_execution.await_args
-    assert final_update.kwargs["status"] == "partial"
-    assert final_update.kwargs["details"]["stages"]["scoring"]["status"] == "deferred"
+    assert await scheduler._has_due_stages() is False
 
 
 @pytest.mark.asyncio
-async def test_scheduler_shutdown_waits_for_active_pipeline_before_stopping(monkeypatch):
+async def test_failed_stage_retries_after_delay_without_prior_completion_marker(
+    monkeypatch,
+):
+    redis = FakeStageRedis({"workflow:retry_after:processing": "1060"})
+    monkeypatch.setattr(scheduler, "redis_client", redis)
+
+    assert await scheduler._stage_is_due("processing", 1059) is False
+    assert await scheduler._stage_is_due("processing", 1060) is True
+
+
+@pytest.mark.asyncio
+async def test_scheduler_shutdown_waits_for_active_dispatcher(monkeypatch):
     events = []
-    release_workflow = asyncio.Event()
+    release_dispatch = asyncio.Event()
 
     class FakeScheduler:
         running = True
@@ -225,17 +282,17 @@ async def test_scheduler_shutdown_waits_for_active_pipeline_before_stopping(monk
         def shutdown(self, wait):
             events.append("shutdown")
 
-    async def active_workflow():
-        events.append("workflow_started")
-        await release_workflow.wait()
-        events.append("workflow_finished")
+    async def active_dispatch():
+        events.append("dispatch_started")
+        await release_dispatch.wait()
+        events.append("dispatch_finished")
 
     async def release_after_yield():
         await asyncio.sleep(0)
-        release_workflow.set()
+        release_dispatch.set()
 
     monkeypatch.setattr(scheduler, "scheduler", FakeScheduler())
-    task = asyncio.create_task(active_workflow())
+    task = asyncio.create_task(active_dispatch())
     scheduler._active_pipeline_tasks.add(task)
     release_task = asyncio.create_task(release_after_yield())
 
@@ -247,41 +304,21 @@ async def test_scheduler_shutdown_waits_for_active_pipeline_before_stopping(monk
 
     assert events == [
         "paused",
-        "workflow_started",
-        "workflow_finished",
+        "dispatch_started",
+        "dispatch_finished",
         "shutdown",
     ]
 
 
 @pytest.mark.asyncio
-async def test_due_scheduler_tick_is_queued(monkeypatch):
-    fake_redis = FakeStageRedis({
-        "workflow:last_completed:sync": "0",
-        "workflow:last_completed:processing": "0",
-        "workflow:last_completed:scoring": "0",
-    })
-    enqueue = AsyncMock()
-    monkeypatch.setattr(scheduler, "redis_client", fake_redis)
-    monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
-
-    await scheduler.run_scheduled_pipeline()
-
-    enqueue.assert_awaited_once_with(
-        "scheduled_pipeline",
-        {},
-        trigger_source="scheduler",
-    )
-
-
-@pytest.mark.asyncio
 async def test_idle_scheduler_tick_does_not_enqueue(monkeypatch):
-    fake_redis = FakeStageRedis({
+    redis = FakeStageRedis({
         "workflow:last_completed:sync": "999",
         "workflow:last_completed:processing": "999",
         "workflow:last_completed:scoring": "999",
     })
     enqueue = AsyncMock()
-    monkeypatch.setattr(scheduler, "redis_client", fake_redis)
+    monkeypatch.setattr(scheduler, "redis_client", redis)
     monkeypatch.setattr(scheduler, "enqueue_workflow_run", enqueue)
 
     await scheduler.run_scheduled_pipeline()

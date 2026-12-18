@@ -216,7 +216,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 **Inputs:** `job_id` path parameter; no request body.
 
-**Preconditions:** The job must have `jobs_posted_status = 'POSTED'`, structured JSON, and eligible-candidate score rows with rule scores.
+**Preconditions:** The job must be active (`job_status = 1`) and have `jobs_posted_status = 'POSTED'`, structured JSON, and eligible-candidate score rows with rule scores.
 
 **What it does:** Selects pending rows for eligible candidates, ranks candidates using rule score and embedding similarity, and sends only eligible top candidates to semantic LLM review with the resume text and verified skill evidence. Candidate eligibility is rechecked before persisting results. Skill claims in the generated review are checked against the structured presence facts. Other pending rows receive a blend of rule score and embedding similarity. Results include semantic score, strengths/weaknesses, recommendation, and score source as applicable.
 
@@ -282,7 +282,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 All sync endpoints require **Backend** access and take no request body or path/query parameters.
 
-The source repositories read content rows from MySQL, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate content sync selects rows with `active_status = 1`; the legacy `is_rejected` field is not used as a filter. A full-source snapshot reconciles `active_status`, `available_for_work`, and `profile_completeness` for existing PostgreSQL rows. Job content sync selects jobs with `job_status = 1`; a full-source snapshot reconciles posting status. Status snapshots do not create missing records. Updated content resets its processing flag, invalidates dependent scores, and clears ranking caches so the next processing/scoring pass refreshes results. Non-`POSTED` jobs are tracked from their first successful status observation and purged on a later sync after 24 hours; their score rows are retained. A job is eligible only when `jobs_posted_status = 'POSTED'`; a candidate is eligible only when active, available for work, and profile complete. Missing or NULL values in those three fields are ineligible. See [architecture.md](./architecture.md) for reconciliation and retention details.
+The source repositories read content rows from MySQL, upsert them into PostgreSQL raw tables, and update the entity sync timestamp. Candidate content sync selects rows with `active_status = 1`; the legacy `is_rejected` field is not used as a filter. A full-source snapshot reconciles `active_status`, `available_for_work`, and `profile_completeness` for existing PostgreSQL rows. Job content sync selects only rows with `job_status = 1 AND jobs_posted_status = 'POSTED'`. Status-only updates reconcile job eligibility fields for existing rows without importing excluded JD content; these updates do not create missing records. Updated content resets its processing flag, invalidates dependent scores, and clears ranking caches so the next processing/scoring pass refreshes results. Inactive or non-`POSTED` jobs are tracked from their first successful status observation and purged on a later sync after 24 hours; their score rows are retained. A job is eligible only when active and `POSTED`; a candidate is eligible only when active, available for work, and profile complete. Missing or NULL values in those candidate fields are ineligible. See [architecture.md](./architecture.md) for reconciliation and retention details.
 
 ### `POST /sync/initial/candidates` — Initial candidate sync
 
@@ -292,7 +292,7 @@ The source repositories read content rows from MySQL, upsert them into PostgreSQ
 
 ### `POST /sync/initial/jobs` — Initial job sync
 
-**Purpose:** Upsert job content selected by the existing `job_status = 1` MySQL query, then reconcile the posting status of all source jobs into matching existing `jobs_raw` records. Status reconciliation does not insert missing jobs or reprocess JD content.
+**Purpose:** Upsert only jobs matching `job_status = 1 AND jobs_posted_status = 'POSTED'`, then reconcile job eligibility metadata for existing `jobs_raw` records. Metadata reconciliation does not insert missing jobs or reprocess JD content.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains the sync result; `synced_count` counts content rows upserted, not status-only updates.
 
@@ -310,7 +310,7 @@ The source repositories read content rows from MySQL, upsert them into PostgreSQ
 
 ### `POST /sync/incremental/jobs` — Incremental job sync
 
-**Purpose:** Upsert job content whose source `updated_at` is later than the saved job cursor, then reconcile posting statuses from a full, unfiltered source snapshot. Thus a posting-status-only change is synchronized even if the JD content query does not return the row.
+**Purpose:** Upsert only active `POSTED` job content whose source `updated_at` falls in the incremental window. A separate keyset-paged query reads only job IDs and eligibility metadata for all changed source jobs, so a change to `job_status` or posting status is applied to an existing PostgreSQL row without fetching excluded JD content. A periodic full metadata snapshot remains as reconciliation.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `entity=job`, `mode=incremental`, and the content-row synced count. The cursor advances only after status reconciliation succeeds.
 
@@ -437,7 +437,7 @@ Both routes are mounted with the backend-wide `read_write` requirement. The manu
 5. Finalizes overall scores and invalidates ranked-result cache entries.
 6. Releases the execution lock.
 
-**Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `job_id`, `status=completed`, and nested `rule`, `semantic`, and `final` results. A non-posted job is skipped by each scoring service; its nested stage responses report `status=job_not_eligible`.
+**Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `job_id`, `status=completed`, and nested `rule`, `semantic`, and `final` results. An inactive or non-posted job is skipped by each scoring service; its nested stage responses report `status=job_not_eligible`.
 
 **Errors:** HTTP 429 when the configured budget is insufficient at submission time. A conflicting reuse of an `Idempotency-Key` returns HTTP 409. A missing/unstructured job can return a nested `job_not_ready` result from the rule or semantic stage rather than a route-level not-found response.
 

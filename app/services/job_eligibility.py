@@ -5,7 +5,12 @@ from app.database.models import JobRaw
 
 
 async def is_job_posted(db: AsyncSession, job_id: int) -> bool:
-    status = await db.scalar(
-        select(JobRaw.jobs_posted_status).where(JobRaw.job_id == job_id)
+    eligible = await db.scalar(
+        select(
+            JobRaw.job_status.is_(True)
+            & (JobRaw.jobs_posted_status == "POSTED")
+        ).where(
+            JobRaw.job_id == job_id
+        )
     )
-    return status == "POSTED"
+    return bool(eligible)

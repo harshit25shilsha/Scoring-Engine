@@ -34,9 +34,17 @@ class Settings(BaseSettings):
 
     # Scheduler
     SYNC_INTERVAL_MINUTES: int = 5
+    SYNC_OVERLAP_MINUTES: int = Field(default=5, ge=0)
+    STATUS_RECONCILIATION_INTERVAL_HOURS: int = Field(default=24, gt=0)
+    SOURCE_ID_RECONCILIATION_INTERVAL_HOURS: int = Field(default=24, gt=0)
+    SOURCE_ID_RECONCILIATION_BATCH_SIZE: int = Field(default=500, gt=0)
     PROCESSING_CLAIM_TIMEOUT_MINUTES: int = Field(default=30, gt=0)
     WORKFLOW_WORKER_ENABLED: bool = True
     WORKFLOW_SCHEDULER_ENABLED: bool = False
+    WORKFLOW_WORKER_CONCURRENCY: int = Field(default=3, ge=1)
+    MAX_CONCURRENT_SCORING_JOBS: int = Field(default=3, ge=1)
+    WORKER_METRICS_HOST: str = "127.0.0.1"
+    WORKER_METRICS_PORT: int = Field(default=8001, ge=1, le=65535)
 
     # AWS
     AWS_ACCESS_KEY: str = ""

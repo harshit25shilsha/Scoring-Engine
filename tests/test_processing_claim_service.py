@@ -2,11 +2,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
 from app.database.models import CandidateRaw, JobRaw
-from app.services import job_processing_service, resume_processing_service
+from app.services import (
+    batch_processing_service,
+    job_processing_service,
+    resume_processing_service,
+)
+from app.services.batch_processing_service import BatchProcessingService
 from app.services.job_processing_service import JobProcessingService
 from app.services.processing_claim_service import (
     claim_pending_jobs,
@@ -14,6 +20,8 @@ from app.services.processing_claim_service import (
     release_job_claim,
 )
 from app.services.resume_processing_service import ResumeProcessingService
+from app.services.s3_service import S3Service
+from app.services.s3_service import S3ObjectNotFoundError
 
 
 class FakeResult:
@@ -60,6 +68,8 @@ async def test_resume_claim_is_atomic_skips_locked_rows_and_recovers_stale_claim
     assert "candidate_raw.active_status IS true" in sql
     assert "candidate_raw.is_rejected" not in sql
     assert "INTERVAL '1 minute'" in sql
+    assert "resume_processed.processed_at" in sql
+    assert "resume_processed.processed_at >" in sql
     assert "resume_processing_owner IS NULL" in sql
     assert db.parameters == {
         "stale_minutes": settings.PROCESSING_CLAIM_TIMEOUT_MINUTES
@@ -77,6 +87,7 @@ async def test_job_claim_only_selects_posted_unprocessed_jds():
     assert claimed == [42]
     assert "jobs_raw.jd_processed IS false" in sql
     assert "jobs_raw.jobs_posted_status = %(jobs_posted_status_1)s" in sql
+    assert "job_processed.processed_at >" in sql
     assert "FOR UPDATE SKIP LOCKED" in sql
 
 
@@ -101,6 +112,175 @@ def test_processing_claim_fields_are_persisted_on_raw_models():
     assert "resume_processing_claimed_at" in CandidateRaw.__table__.columns
     assert "jd_processing_owner" in JobRaw.__table__.columns
     assert "jd_processing_claimed_at" in JobRaw.__table__.columns
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_bucket", "expected_key"),
+    [
+        (
+            "https://ebench-prod.s3.ap-south-1.amazonaws.com/"
+            "resume/Ananya_Mishra_MA191882/Ashish_Resume_(1)_1797487753710.pdf",
+            "ebench-prod",
+            "resume/Ananya_Mishra_MA191882/Ashish_Resume_(1)_1797487753710.pdf",
+        ),
+        (
+            "https://ebench-prod.s3.ap-south-1.amazonaws.com/"
+            "veenayak_Resume_2025.pdf",
+            "ebench-prod",
+            "veenayak_Resume_2025.pdf",
+        ),
+        (
+            "https://ebench-prod.s3.ap-south-1.amazonaws.com/"
+            "resume/Priya_Sharma_SP816880/resume-demo_1797590782176.pdf",
+            "ebench-prod",
+            "resume/Priya_Sharma_SP816880/resume-demo_1797590782176.pdf",
+        ),
+        (
+            "https://ebench-prod.s3.ap-south-1.amazonaws.com/resume_(1).pdf",
+            "ebench-prod",
+            "resume_(1).pdf",
+        ),
+        (
+            "https://s3.ap-south-1.amazonaws.com/ebench-prod/resume/file%20name.pdf",
+            "ebench-prod",
+            "resume/file name.pdf",
+        ),
+        (
+            "s3://ebench-prod/resume/file.pdf",
+            "ebench-prod",
+            "resume/file.pdf",
+        ),
+        (
+            "https://cdn.example.com/resume/file.pdf?download=1",
+            "configured-bucket",
+            "resume/file.pdf",
+        ),
+        (
+            "resume/file%20name.pdf",
+            "configured-bucket",
+            "resume/file%20name.pdf",
+        ),
+    ],
+)
+def test_s3_url_uses_url_bucket_and_decodes_object_key(
+    source, expected_bucket, expected_key
+):
+    assert S3Service._extract_location(
+        source,
+        default_bucket="configured-bucket",
+    ) == (expected_bucket, expected_key)
+
+
+def test_s3_download_uses_bucket_from_full_object_url():
+    service = S3Service.__new__(S3Service)
+    service.bucket = "configured-bucket"
+    service.client = MagicMock()
+    body = MagicMock()
+    body.read.return_value = b"resume bytes"
+    service.client.get_object.return_value = {"Body": body}
+
+    result = service.download_file(
+        "https://ebench-prod.s3.ap-south-1.amazonaws.com/"
+        "resume/candidate/resume.pdf"
+    )
+
+    assert result == b"resume bytes"
+    service.client.get_object.assert_called_once_with(
+        Bucket="ebench-prod",
+        Key="resume/candidate/resume.pdf",
+    )
+
+
+def test_s3_missing_key_raises_a_classifiable_error():
+    service = S3Service.__new__(S3Service)
+    service.bucket = "configured-bucket"
+    service.client = MagicMock()
+    service.client.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
+        "GetObject",
+    )
+
+    with pytest.raises(S3ObjectNotFoundError, match="bucket=ebench-prod"):
+        service.download_file(
+            "https://ebench-prod.s3.ap-south-1.amazonaws.com/"
+            "resume/candidate/resume.pdf"
+        )
+
+
+@pytest.mark.asyncio
+async def test_missing_s3_object_is_quarantined_until_source_changes(monkeypatch):
+    service = ResumeProcessingService.__new__(ResumeProcessingService)
+    service.db = SimpleNamespace()
+    service._store_result = AsyncMock()
+    service._mark_candidate_processed = AsyncMock()
+    monkeypatch.setattr(
+        resume_processing_service,
+        "refresh_resume_claims",
+        AsyncMock(return_value=1),
+    )
+
+    result = await service.record_source_missing(
+        425,
+        "claim-owner",
+        S3ObjectNotFoundError("S3 object not found"),
+    )
+
+    assert result["status"] == "source_missing"
+    service._store_result.assert_awaited_once()
+    assert service._store_result.await_args.kwargs["parse_status"] == "SOURCE_MISSING"
+    service._mark_candidate_processed.assert_awaited_once_with(
+        425,
+        True,
+        claim_owner="claim-owner",
+    )
+
+
+@pytest.mark.asyncio
+async def test_parallel_resume_batch_persists_missing_s3_object_terminally(monkeypatch):
+    candidate = SimpleNamespace(
+        candidate_id=425,
+        resume_file_url="https://ebench-prod.s3.ap-south-1.amazonaws.com/missing.pdf",
+        resume_file_name="missing.pdf",
+    )
+    db = FakeSession([candidate])
+    service = BatchProcessingService.__new__(BatchProcessingService)
+    service.db = db
+
+    class FakeResumeService:
+        def __init__(self):
+            self.record_source_missing = AsyncMock(
+                return_value={"candidate_id": 425, "status": "source_missing"}
+            )
+
+        @staticmethod
+        def fetch_and_clean_sync(*_args):
+            raise S3ObjectNotFoundError("S3 object not found")
+
+    service.resume_service = FakeResumeService()
+    claim = AsyncMock(side_effect=[[425], []])
+    monkeypatch.setattr(batch_processing_service, "claim_pending_resumes", claim)
+    monkeypatch.setattr(
+        batch_processing_service,
+        "refresh_resume_claims",
+        AsyncMock(return_value=1),
+    )
+    monkeypatch.setattr(
+        batch_processing_service,
+        "release_resume_claim",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        batch_processing_service.settings,
+        "GROQ_BATCH_DELAY_SECONDS",
+        0,
+    )
+
+    summary = await service.process_all_resumes_parallel_fetch()
+
+    assert summary["status"] == "partial"
+    assert summary["failed"] == 1
+    assert "S3 object not found" in summary["failed_details"][0]["reason"]
+    service.resume_service.record_source_missing.assert_awaited_once()
 
 
 @pytest.mark.asyncio

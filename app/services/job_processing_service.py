@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
@@ -76,6 +77,7 @@ class JobProcessingService:
             existing
             and existing.jd_hash == content_hash
             and existing.structured_json
+            and existing.parse_status == "STRUCTURED"
         ):
             logger.info(f"[job] job={job_id} unchanged, skipping")
             if not await is_job_posted(self.db, job_id):
@@ -88,7 +90,7 @@ class JobProcessingService:
         structured = None
         structured_error = None
         try:
-            structured = self.extractor.extract(cleaned)
+            structured = await asyncio.to_thread(self.extractor.extract, cleaned)
         except Exception as e:
             structured_error = str(e)
             logger.error(f"[groq] JD structuring failed for job={job_id}: {e}")
@@ -102,7 +104,10 @@ class JobProcessingService:
         embedding_vector = None
         if structured:
             try:
-                embedding_vector = self.embedder.generate(cleaned)
+                embedding_vector = await asyncio.to_thread(
+                    self.embedder.generate,
+                    cleaned,
+                )
             except Exception as e:
                 logger.error(f"[embeddings] failed for job={job_id}: {e}")
 

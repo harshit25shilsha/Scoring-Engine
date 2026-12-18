@@ -3,7 +3,8 @@ import json
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,6 +24,8 @@ from app.scoring.similarity import blend_fallback_score
 from app.services.job_eligibility import is_job_posted
 from app.services.candidate_eligibility import (
     candidate_eligibility_conditions,
+    candidate_resume_ready_conditions,
+    is_candidate_resume_ready,
     is_candidate_eligible,
 )
 
@@ -48,8 +51,15 @@ class SemanticScoringService:
         if not await is_job_posted(self.db, job_id):
             return {"job_id": job_id, "status": "job_not_eligible"}
 
+        if not job_raw.jd_processed:
+            return {"job_id": job_id, "status": "job_not_ready"}
+
         job_processed = await self.db.get(JobProcessed, job_id)
-        if job_processed is None or not job_processed.structured_json:
+        if (
+            job_processed is None
+            or job_processed.parse_status != "STRUCTURED"
+            or not job_processed.structured_json
+        ):
             return {"job_id": job_id, "status": "job_not_ready"}
 
         job_structured = json.loads(job_processed.structured_json)
@@ -59,10 +69,15 @@ class SemanticScoringService:
                 CandidateRaw,
                 CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
             )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
             .where(
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_(None),
+                *candidate_resume_ready_conditions(),
                 *candidate_eligibility_conditions(),
             )
         )
@@ -83,17 +98,31 @@ class SemanticScoringService:
             if (s.rule_score or 0) >= settings.SEMANTIC_REVIEW_MIN_RULE_SCORE
         ][: settings.SEMANTIC_REVIEW_TOP_N_PER_JOB]
 
-        eligible_ids = {s.id for s in eligible_for_llm}
-        fallback_candidates = [s for s in ranked if s.id not in eligible_ids]
+        eligible_score_rows = [
+            (score.id, score.candidate_id) for score in eligible_for_llm
+        ]
+        eligible_ids = {score_id for score_id, _ in eligible_score_rows}
+        fallback_score_ids = {s.id for s in ranked if s.id not in eligible_ids}
+        score_inputs = {
+            score.id: (
+                score.candidate_id,
+                score.rule_score,
+                score.embedding_similarity,
+            )
+            for score in pending_scores
+        }
 
         logger.info(
             f"[semantic-score] job={job_id} total_pending={len(pending_scores)} "
-            f"llm_review={len(eligible_for_llm)} fallback={len(fallback_candidates)}"
+            f"llm_review={len(eligible_for_llm)} fallback={len(fallback_score_ids)}"
         )
 
         llm_reviewed, llm_failed = 0, 0
+        failed_llm_score_ids: set[int] = set()
 
-        candidate_ids = [s.candidate_id for s in eligible_for_llm]
+        candidate_ids = [
+            candidate_id for _, candidate_id in eligible_score_rows
+        ]
         resumes_map = {}
         if candidate_ids:
             res_result = await self.db.execute(
@@ -104,23 +133,31 @@ class SemanticScoringService:
                 )
                 .where(
                     ResumeProcessed.candidate_id.in_(candidate_ids),
+                    *candidate_resume_ready_conditions(),
                     *candidate_eligibility_conditions(),
                 )
             )
             fetched_resumes = res_result.scalars().all()
-            resumes_map = {r.candidate_id: r for r in fetched_resumes}
+            resumes_map = {
+                resume.candidate_id: {
+                    "structured_json": resume.structured_json,
+                    "cleaned_text": resume.cleaned_text,
+                    "resume_text": resume.resume_text,
+                }
+                for resume in fetched_resumes
+            }
 
         # Claim and process each eligible candidate one-at-a-time using FOR UPDATE SKIP LOCKED
         # This prevents duplicate work across concurrent workers by letting the DB lock the row.
-        fallback_scored = 0
-        for score_row in eligible_for_llm:
+        for score_id, candidate_id in eligible_score_rows:
+            claimed = None
             try:
                 # Try to atomically claim this candidate row. If another worker has locked it,
                 # skip it (SKIP LOCKED). Use existing transaction if present to avoid nested begins.
                 claim_q = (
                     select(CandidateJobScore)
                     .where(
-                        CandidateJobScore.id == score_row.id,
+                        CandidateJobScore.id == score_id,
                         CandidateJobScore.semantic_score.is_(None),
                     )
                     .with_for_update(skip_locked=True)
@@ -132,8 +169,9 @@ class SemanticScoringService:
                     continue
 
                 resume = resumes_map.get(claimed.candidate_id)
-                if resume is None or not resume.structured_json:
+                if resume is None or not resume["structured_json"]:
                     llm_failed += 1
+                    failed_llm_score_ids.add(claimed.id)
                     logger.warning(
                         f"[semantic-score] missing or empty resume for candidate={claimed.candidate_id} job={job_id}"
                     )
@@ -142,11 +180,15 @@ class SemanticScoringService:
                 if not await is_candidate_eligible(self.db, claimed.candidate_id):
                     await self.db.rollback()
                     continue
+                if not await is_candidate_resume_ready(self.db, claimed.candidate_id):
+                    await self.db.rollback()
+                    continue
 
                 try:
-                    candidate_structured = json.loads(resume.structured_json)
+                    candidate_structured = json.loads(resume["structured_json"])
                 except json.JSONDecodeError:
                     llm_failed += 1
+                    failed_llm_score_ids.add(claimed.id)
                     logger.exception(
                         f"[semantic-score] invalid resume JSON for candidate={claimed.candidate_id} job={job_id}"
                     )
@@ -155,7 +197,9 @@ class SemanticScoringService:
 
                 # The rule scorer's persisted facts include lexical/semantic matches and
                 # the source span used to support each one.
-                resume_text = resume.cleaned_text or resume.resume_text or ""
+                resume_text = (
+                    resume["cleaned_text"] or resume["resume_text"] or ""
+                )
                 score_evidence = json.loads(claimed.evidence or "{}")
                 skill_facts = score_evidence.get("skills", {})
                 present_skills = merge_skills(
@@ -220,28 +264,61 @@ class SemanticScoringService:
                         f"LLM-reviewed semantic_score={claimed.semantic_score}"
                     )
                 except Exception as e:
+                    if isinstance(e, SQLAlchemyError):
+                        await self.db.rollback()
+                        raise
                     llm_failed += 1
+                    failed_llm_score_ids.add(claimed.id)
                     await self.db.rollback()
                     logger.exception(
                         f"[semantic-score] candidate={claimed.candidate_id} job={job_id} failed: {e}"
                     )
 
+            except SQLAlchemyError:
+                await self.db.rollback()
+                raise
             except Exception:
+                if claimed is not None:
+                    failed_llm_score_ids.add(claimed.id)
+                    llm_failed += 1
+                    await self.db.rollback()
                 logger.exception(
-                    f"[semantic-score] unexpected error claiming/processing candidate={score_row.candidate_id} job={job_id}"
+                    f"[semantic-score] unexpected error claiming/processing candidate={candidate_id} job={job_id}"
                 )
 
             await asyncio.sleep(settings.GROQ_BATCH_DELAY_SECONDS)
 
-        # Apply fallback scores for remaining candidates (no LLM review).
-        
-        for score_row in fallback_candidates:
-            try:
-                if not await is_candidate_eligible(self.db, score_row.candidate_id):
-                    continue
-
-                score_row.semantic_score = blend_fallback_score(score_row.embedding_similarity, score_row.rule_score)
-                
+        # Candidates whose detailed LLM review fails still receive the existing
+        # embedding fallback so a provider error cannot leave ready pairs incomplete.
+        fallback_score_ids.update(failed_llm_score_ids)
+        fallback_scored = 0
+        if fallback_score_ids:
+            fallback_result = await self.db.execute(
+                select(CandidateJobScore)
+                .join(
+                    CandidateRaw,
+                    CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
+                )
+                .join(
+                    ResumeProcessed,
+                    ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+                )
+                .where(
+                    CandidateJobScore.id.in_(fallback_score_ids),
+                    CandidateJobScore.job_id == job_id,
+                    CandidateJobScore.rule_score.is_not(None),
+                    CandidateJobScore.semantic_score.is_(None),
+                    *candidate_resume_ready_conditions(),
+                    *candidate_eligibility_conditions(),
+                )
+            )
+            fallback_rows = fallback_result.scalars().all()
+            for score_row in fallback_rows:
+                _, rule_score, embedding_similarity = score_inputs[score_row.id]
+                score_row.semantic_score = blend_fallback_score(
+                    embedding_similarity,
+                    rule_score,
+                )
                 score_row.recommendation = (
                     "Not selected for detailed AI review this cycle (outside top-ranked "
                     "candidates by rule + embedding similarity). Score blends resume-to-job "
@@ -250,20 +327,37 @@ class SemanticScoringService:
                 score_row.llm_reviewed = False
                 score_row.generated_at = datetime.now(timezone.utc)
                 score_row.score_source = "embedding_fallback"
-                await self.db.commit()
                 fallback_scored += 1
-            except Exception:
-                await self.db.rollback()
-                logger.exception(
-                    f"[semantic-score] fallback scoring failed for candidate={score_row.candidate_id} job={job_id}"
-                )
+            if fallback_rows:
+                await self.db.commit()
 
+        remaining_result = await self.db.execute(
+            select(func.count())
+            .select_from(CandidateJobScore)
+            .join(
+                CandidateRaw,
+                CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
+            )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
+            .where(
+                CandidateJobScore.job_id == job_id,
+                CandidateJobScore.rule_score.is_not(None),
+                CandidateJobScore.semantic_score.is_(None),
+                *candidate_resume_ready_conditions(),
+                *candidate_eligibility_conditions(),
+            )
+        )
+        remaining = remaining_result.scalar_one()
         summary = {
             "job_id": job_id,
-            "status": "completed",
+            "status": "partial" if remaining else "completed",
             "llm_reviewed": llm_reviewed,
             "llm_failed": llm_failed,
             "fallback_scored": fallback_scored,
+            "remaining": remaining,
         }
         logger.info(f"[semantic-score] job={job_id} cycle complete — {summary}")
         return summary

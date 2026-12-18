@@ -3,7 +3,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.candidate_routes import get_candidate_scores
-from app.database.models import CandidateJobScore, CandidateRaw, JobRaw
+from app.database.models import (
+    CandidateJobScore,
+    CandidateRaw,
+    JobProcessed,
+    JobRaw,
+    ResumeProcessed,
+)
 from app.services.final_scoring_service import FinalScoringService
 
 
@@ -13,6 +19,8 @@ async def open_scoring_session():
         await connection.run_sync(JobRaw.__table__.create)
         await connection.run_sync(CandidateRaw.__table__.create)
         await connection.run_sync(CandidateJobScore.__table__.create)
+        await connection.run_sync(ResumeProcessed.__table__.create)
+        await connection.run_sync(JobProcessed.__table__.create)
     session = async_sessionmaker(engine, expire_on_commit=False)()
     return engine, session
 
@@ -33,12 +41,27 @@ async def test_ranked_results_sort_and_filter_by_effective_override(monkeypatch)
         lambda *args: _done(),
     )
     try:
-        db.add(JobRaw(job_id=101, job_status=True, jobs_posted_status="POSTED"))
+        db.add(JobRaw(
+            job_id=101,
+            job_status=True,
+            jobs_posted_status="POSTED",
+            jd_processed=True,
+        ))
         db.add_all([
-            CandidateRaw(candidate_id=1, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
-            CandidateRaw(candidate_id=2, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
-            CandidateRaw(candidate_id=3, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE"),
+            CandidateRaw(candidate_id=1, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE", resume_processed=True),
+            CandidateRaw(candidate_id=2, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE", resume_processed=True),
+            CandidateRaw(candidate_id=3, active_status=True, is_rejected=False, available_for_work=True, profile_completeness="COMPLETE", resume_processed=False),
         ])
+        db.add_all([
+            ResumeProcessed(candidate_id=candidate_id, structured_json="{}", parse_status="STRUCTURED")
+            for candidate_id in (1, 2)
+        ])
+        db.add(ResumeProcessed(
+            candidate_id=3,
+            structured_json=None,
+            parse_status="PARSED_ONLY",
+        ))
+        db.add(JobProcessed(job_id=101, structured_json="{}", parse_status="STRUCTURED"))
         db.add_all([
             CandidateJobScore(
                 candidate_id=1, job_id=101, overall_score=80, override_score=95
@@ -56,8 +79,8 @@ async def test_ranked_results_sort_and_filter_by_effective_override(monkeypatch)
             101, page_size=10, min_score=92
         )
 
-        assert [row["candidate_id"] for row in ranked["results"]] == [1, 2, 3]
-        assert [row["effective_score"] for row in ranked["results"]] == [95, 90, 70]
+        assert [row["candidate_id"] for row in ranked["results"]] == [1, 2]
+        assert [row["effective_score"] for row in ranked["results"]] == [95, 90]
         assert ranked["results"][0]["overall_score"] == 80
         assert [row["candidate_id"] for row in filtered["results"]] == [1]
     finally:
@@ -95,13 +118,29 @@ async def test_finalization_preserves_override_as_effective_score(monkeypatch):
         lambda *args: _done(),
     )
     try:
-        db.add(JobRaw(job_id=101, job_status=True, jobs_posted_status="POSTED"))
+        db.add(JobRaw(
+            job_id=101,
+            job_status=True,
+            jobs_posted_status="POSTED",
+            jd_processed=True,
+        ))
         db.add(CandidateRaw(
             candidate_id=1,
             active_status=True,
             is_rejected=False,
             available_for_work=True,
             profile_completeness="COMPLETE",
+            resume_processed=True,
+        ))
+        db.add(ResumeProcessed(
+            candidate_id=1,
+            structured_json="{}",
+            parse_status="STRUCTURED",
+        ))
+        db.add(JobProcessed(
+            job_id=101,
+            structured_json="{}",
+            parse_status="STRUCTURED",
         ))
         db.add(CandidateJobScore(
             candidate_id=1,

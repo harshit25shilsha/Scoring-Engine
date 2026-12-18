@@ -136,7 +136,7 @@ curl -sS "$BASE_URL/workflow-runs/$RUN_ID" \
   -H "X-API-Key: $READ_WRITE_KEY"
 ```
 
-Repeat the GET until `status` is `succeeded` or `failed`. The completed result is in `result`; a terminal failure is in `error`. The terminal `workflow-queue completed run=...` log confirms completion, but the status endpoint returns the run's result.
+Repeat the GET until `status` is `succeeded`, `partial`, or `failed`. A partial run is terminal but includes incomplete item details in `result`; a terminal failure is in `error`.
 
 Next, queue and wait for each batch **one at a time**:
 
@@ -166,9 +166,9 @@ Initial synchronization upserts rows; it does not process resumes/JDs or calcula
 
 ### Queued workflow behavior
 
-Sync, resume/job processing, and scoring `POST` requests return **202 Accepted** with a `run_id`; they do not wait for the work to finish. Poll `GET /workflow-runs/{run_id}` for `queued`, `running`, `succeeded`, or `failed`, and inspect `result` or `error` at the terminal state.
+Sync, resume/job processing, and scoring `POST` requests return **202 Accepted** with a `run_id`; they do not wait for the work to finish. Poll `GET /workflow-runs/{run_id}` for `queued`, `running`, `succeeded`, `partial`, or `failed`, and inspect `result` or `error` at the terminal state.
 
-The scheduler and manual API requests share `workflow_runs` and the same single workflow worker. Runs execute sequentially, so existing queued work can run before a newly submitted initial sync. The scheduler's due-stage timestamps are stored in Redis and survive Uvicorn restarts; with the scheduler enabled, an overdue scheduled pipeline may start immediately. Disable the scheduler during first-time bootstrap to avoid this race. Disabling it does not cancel runs that are already queued.
+The scheduler and manual API requests share `workflow_runs`. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops can execute runs concurrently, while resource-scoped locks prevent overlapping work on the same sync, processing, or scoring resource. Independent queued work may therefore run alongside the initial sync. Check for older active runs before bootstrap and use the initial-sync `run_id` to confirm that specific import completed. The scheduler's due-stage timestamps are stored in Redis and survive Uvicorn restarts; with the scheduler enabled, an overdue scheduled pipeline may start immediately. Disable the scheduler during first-time bootstrap to avoid that race. Disabling it does not cancel runs that are already queued.
 
 Before bootstrap, inspect any older active queue entries and let them finish:
 
@@ -187,13 +187,13 @@ If a client times out before receiving the accepted response, retry with the sam
 
 The initial endpoint queues candidate sync followed by job sync. After the run succeeds, each result includes `entity`, `mode`, `synced_count`, and `status`. Candidate content synchronization selects rows with `active_status = 1`; `is_rejected` is retained as legacy source data and is not an eligibility filter. Job content synchronization selects:
 
-- jobs with `job_status = 1`.
+- jobs with `job_status = 1` and `jobs_posted_status = 'POSTED'`. `ONHOLD`, `EXPIRED`, `DELETED`, and other posting statuses are not imported as JD content.
 
-After the JD content upsert, job sync separately fetches the latest `job_id` and `jobs_posted_status` for every source job, including jobs where `job_status = 0`. It updates only the status of matching existing PostgreSQL rows; it does not create missing historical JD rows or reprocess JD content. Incremental job sync performs this full status reconciliation even when the changed job is not returned by the content query.
+Job sync also reads only job ID and eligibility-status metadata for changed source jobs and during periodic reconciliation. It updates matching PostgreSQL rows without copying excluded jobs' JD content, so an imported job that becomes inactive or non-POSTED is no longer treated as eligible. This status-only reconciliation does not create missing jobs or reprocess JD content.
 
 Candidate sync also fetches every source candidate's `candidate_id`, `active_status`, `available_for_work`, and `profile_completeness` in a full status snapshot. On both initial and incremental sync it updates these eligibility fields for existing PostgreSQL candidate rows, including candidates no longer returned by the content query. A candidate is eligible only when `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`; missing or NULL values in these three fields are ineligible. The legacy `is_rejected` column does not affect eligibility. Failed or incomplete snapshots are not applied. Eligibility changes invalidate cached rankings for jobs associated with affected candidates.
 
-The first successful snapshot that sees a job in any status other than `POSTED` starts its 24-hour local retention timer. If it returns to `POSTED`, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `alembic upgrade head` before deploying this behavior to create the tracking table.
+The first successful snapshot that sees a job with `job_status != 1` or a posting status other than `POSTED` starts its 24-hour local retention timer. If it becomes active and `POSTED` again, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `alembic upgrade head` before deploying this behavior to create the tracking table.
 
 The candidate source table must provide a resume filename and S3 URL for each candidate you intend to process. The job source table must provide a non-empty job description.
 
@@ -228,7 +228,7 @@ The service then:
 
 1. Loads that candidate's raw row from PostgreSQL.
 2. Requires both `resume_file_url` and `resume_file_name`.
-3. Downloads the S3 object using the configured bucket and the key derived from the URL/path.
+3. Downloads from the bucket embedded in a standard S3 URL; raw keys and custom-host URLs use the configured bucket.
 4. Extracts text from a `.pdf` or `.docx` file. Other extensions are unsupported.
 5. Cleans the extracted text. For LLM input longer than 24,000 characters, it retains the beginning and ending sections and omits the middle.
 6. Computes a SHA-256 hash of the downloaded bytes. If unchanged from the stored hash, it skips extraction and reports `unchanged`.
@@ -246,6 +246,7 @@ Possible single-resume response statuses include:
 | `unchanged` | File content hash matches the stored version; no duplicate processing. |
 | `no_resume` | Candidate has no usable URL or filename. |
 | `unsupported_format` | Filename extension is not PDF or DOCX. |
+| `source_missing` | The S3 URL's bucket/key returned `NoSuchKey`; it is quarantined until the source changes or a manual retry is requested. |
 | `failed` | Download, extraction, or another processing step failed. |
 | `not_found` | Candidate ID does not exist in PostgreSQL. |
 
@@ -293,7 +294,7 @@ $jobResult
 
 The service:
 
-1. Loads the raw job and verifies its current `jobs_posted_status` is `POSTED`. Other statuses return `job_not_eligible` before Groq or embedding work.
+1. Loads the raw job and verifies it is active (`job_status = 1`) and its current `jobs_posted_status` is `POSTED`. Inactive or other-status jobs return `job_not_eligible` before Groq or embedding work.
 2. Loads `JobRaw.job_description`; returns `no_description` if it is empty or `not_found` for an unknown job ID.
 3. Hashes the original text. If unchanged, it rechecks the posting status before reporting `unchanged` and setting `jd_processed=true`.
 4. Cleans the text and passes up to 24,000 characters to Groq, preserving its beginning and ending when truncation is needed.
@@ -326,13 +327,13 @@ $jobBatchResult = Wait-WorkflowRun $jobBatchAccepted
 $jobBatchResult
 ```
 
-Job batches are sequential, process only `POSTED` JDs, and use `GROQ_BATCH_DELAY_SECONDS` between attempts. Single-job processing and failed-structuring retries also skip non-posted jobs.
+Job batches are sequential, process only active `POSTED` JDs, and use `GROQ_BATCH_DELAY_SECONDS` between attempts. Single-job processing and failed-structuring retries also skip inactive or non-posted jobs.
 
 As with resumes, unchanged JD content is skipped by hash. Prompt changes alone do not re-extract an already-structured JD; deliberately invalidate its stored processing hash and processed flag before reprocessing if updated extraction is required.
 
 ### 4. Generate scores
 
-There are three scoring stages. The job description and candidate resumes must have structured output before they can be used, the job must have `jobs_posted_status = 'POSTED'`, and the candidate must have `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`. These conditions apply to automatic scoring, direct scoring calls, and ranked results. Missing or NULL values in these candidate eligibility fields are ineligible. `is_rejected` is a legacy column and does not affect eligibility. `jobs_posted_status` is the sole job eligibility field; `job_status` is not an additional scoring condition. Non-posted jobs and ineligible candidates are excluded without deleting their score rows.
+There are three scoring stages. The job description and candidate resumes must have structured output before they can be used, the job must have `job_status = 1` and `jobs_posted_status = 'POSTED'`, and the candidate must have `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`. These conditions apply to automatic scoring, direct scoring calls, and ranked results. Missing or NULL values in these candidate eligibility fields are ineligible. `is_rejected` is a legacy column and does not affect candidate eligibility. Non-POSTED/inactive jobs and ineligible candidates are excluded without deleting their score rows immediately.
 
 ```powershell
 # Stage 1: rule scores for all structured resumes against this job
@@ -437,19 +438,23 @@ Each endpoint selects structured rows missing embeddings, processes batches of 3
 
 ## What runs automatically
 
-Starting the API also starts one coordinated APScheduler dispatcher:
+Starting the API also starts one APScheduler dispatcher that queues independent stage workflows:
 
 | Stage | Setting | Work |
 |---|---|---|
 | Incremental sync | `SYNC_INTERVAL_MINUTES` (default 5) | Sync candidates, then jobs. |
-| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Sync first, then process pending resumes and jobs. |
-| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Sync and process first, then score posted jobs with missing candidate-pair overall scores, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
+| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Queue pending resume and posted-JD processing. |
+| Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Queue scoring for ready candidate-job pairs, up to `MAX_JOBS_PER_SCORING_CYCLE`. |
 
-The processing schedule runs pending records and retries `PARSED_ONLY`/`FAILED` extraction records. The scoring schedule considers jobs marked `jd_processed=true`, with `jobs_posted_status = 'POSTED'`, and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
+The processing schedule runs pending records and retries `PARSED_ONLY`/transient `FAILED` records after a 30-minute per-record cooldown. Confirmed missing S3 objects and unsupported formats are not retried automatically unless their source URL/filename changes; submit `POST /process-resume/{candidate_id}` for an explicit retry. The scoring schedule considers active jobs marked `jd_processed=true`, with `jobs_posted_status = 'POSTED'`, and candidate pairs without an overall score. `DAILY_TOKEN_LIMIT` is checked before an auto-scoring cycle; a cycle can be skipped when the configured budget appears exhausted.
 
-The dispatcher checks once per minute and runs due stages in sync → processing → scoring order. A due downstream stage runs its prerequisites first, so sync or processing can run earlier than its own interval. Stage timestamps are shared in Redis and retained across application restarts; an overdue stage may therefore be queued immediately after startup. If processing reports failed items, due scoring is deferred and retried at its next interval after the prerequisite processing pass. For a new database, keep the scheduler disabled until initial sync and first processing have completed.
+The dispatcher checks once per minute and enqueues each due stage as a separate durable workflow. If a scheduled sync is due or still running, due processing and scoring wait for it; otherwise processing and scoring can run concurrently. Scheduled resume processing overlaps S3 download/text extraction for up to five candidates while keeping Groq structuring sequential. Scoring only selects eligible pairs with successfully structured resumes and JDs, so pending or failed processing records do not block ready pairs; completed rule scores are not recalculated, and failed LLM reviews use the configured embedding fallback. Stage timestamps are shared in Redis and retained across application restarts; overdue stages may be queued after startup. Keep the scheduler disabled until initial sync is complete for a new database. Set `WORKFLOW_WORKER_CONCURRENCY` to at least `2` on the worker that runs scheduled stages to allow processing and scoring to overlap.
 
-Long-running manual requests and due scheduled work are stored in the PostgreSQL `workflow_runs` queue. Workers claim jobs with expiring leases, retry transient failures, and use the shared renewable Redis lock to prevent overlapping execution across replicas. A busy workflow stays queued instead of causing an HTTP 409. Scheduler stage details remain in `workflow_execution_logs`; queue status and results are in `workflow_runs`.
+Partial processing runs are retried at the next normal processing interval; partial scoring runs retry sooner and only revisit incomplete pairs. Exceptions still use the short scheduler retry delay.
+
+Long-running manual requests and due scheduled work are stored in the PostgreSQL `workflow_runs` queue. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim jobs with expiring leases and retry transient failures. Active scheduled workflows of the same type are coalesced. Resource-scoped Redis locks prevent duplicate syncs or scoring for the same job; PostgreSQL claims prevent duplicate resume/JD processing. Scoring concurrency remains bounded by `MAX_CONCURRENT_SCORING_JOBS`. A busy workflow stays queued instead of causing an HTTP 409. Scheduler stage details remain in `workflow_execution_logs`; queue status and results are in `workflow_runs`.
+
+`GET /ready` checks PostgreSQL, MySQL, and Redis. The API's Prometheus endpoint is `GET /metrics` and requires a `read_write` API key. A standalone worker exposes its metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT/metrics`; leave it bound to loopback unless your deployment protects that endpoint.
 
 Inspect recent scheduler executions with:
 
@@ -528,7 +533,7 @@ Common symptoms:
 - Redis rate limiting is fail-open. Token-budget accounting is also best-effort; do not treat it as a hard provider quota.
 - Manual score overrides preserve the calculated `overall_score` and set the effective ranking score. Current rankings still omit rows until a calculated score exists. See [auth.md](./auth.md) for access requirements.
 - APScheduler is process-local, but its workflow execution is coordinated across replicas through Redis. Redis must be available for background and manual sync, processing, and scoring.
-- On shutdown, the FastAPI lifespan pauses new scheduler ticks and waits for the active coordinated workflow to finish before stopping APScheduler. This can delay shutdown while a long batch is active.
+- On shutdown, the FastAPI lifespan pauses new scheduler ticks and waits for active dispatcher ticks before stopping APScheduler. Active stage workflows are handled by the queue worker's lease and requeue behavior.
 - Apply `alembic upgrade head` to create the `workflow_execution_logs` table before deploying this monitoring change.
 - Execution history is not automatically pruned; apply the deployment's normal database retention policy to `workflow_execution_logs`.
 

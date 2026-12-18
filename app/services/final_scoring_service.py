@@ -7,8 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.config.logging import logger
 from app.database.models import CandidateJobScore, CandidateRaw, JobRaw
+from app.database.models import JobProcessed, ResumeProcessed
 from app.services.job_eligibility import is_job_posted
-from app.services.candidate_eligibility import candidate_eligibility_conditions
+from app.services.candidate_eligibility import (
+    candidate_eligibility_conditions,
+    candidate_resume_ready_conditions,
+)
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
 
 
@@ -40,16 +44,32 @@ class FinalScoringService:
         if not await self._refresh_job_posting_status(job_raw):
             return {"job_id": job_id, "status": "job_not_eligible"}
 
+        if not job_raw.jd_processed:
+            return {"job_id": job_id, "status": "job_not_ready"}
+        job_processed = await self.db.get(JobProcessed, job_id)
+        if (
+            job_processed is None
+            or job_processed.parse_status != "STRUCTURED"
+            or not job_processed.structured_json
+        ):
+            return {"job_id": job_id, "status": "job_not_ready"}
+
         result = await self.db.execute(
             select(CandidateJobScore)
             .join(
                 CandidateRaw,
                 CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
             )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
             .where(
                 CandidateJobScore.job_id == job_id,
                 CandidateJobScore.rule_score.is_not(None),
                 CandidateJobScore.semantic_score.is_not(None),
+                CandidateJobScore.overall_score.is_(None),
+                *candidate_resume_ready_conditions(),
                 *candidate_eligibility_conditions(),
             )
         )
@@ -71,6 +91,9 @@ class FinalScoringService:
             await self.db.rollback()
             await invalidate_ranked_candidates_cache(job_id)
             return {"job_id": job_id, "status": "job_not_eligible"}
+        if not job_raw.jd_processed:
+            await self.db.rollback()
+            return {"job_id": job_id, "status": "job_not_ready"}
 
         await self.db.commit()
         logger.info(f"[final-score] job={job_id} finalized={updated}")
@@ -132,6 +155,17 @@ class FinalScoringService:
         if not await self._refresh_job_posting_status(job_raw):
             await invalidate_ranked_candidates_cache(job_id)
             return self._empty_ranked_candidates(job_id, page, page_size, "job_not_eligible")
+        if not job_raw.jd_processed:
+            await invalidate_ranked_candidates_cache(job_id)
+            return self._empty_ranked_candidates(job_id, page, page_size, "job_not_ready")
+        job_processed = await self.db.get(JobProcessed, job_id)
+        if (
+            job_processed is None
+            or job_processed.parse_status != "STRUCTURED"
+            or not job_processed.structured_json
+        ):
+            await invalidate_ranked_candidates_cache(job_id)
+            return self._empty_ranked_candidates(job_id, page, page_size, "job_not_ready")
 
         cached = await get_cached_ranked_candidates(job_id, page, page_size, min_score, sort_by, sort_order)
         if cached is not None:
@@ -147,21 +181,28 @@ class FinalScoringService:
             CandidateJobScore.override_score,
             CandidateJobScore.overall_score,
         )
-        query = (
+        ranking_filters = [
+            CandidateJobScore.job_id == job_id,
+            CandidateJobScore.overall_score.is_not(None),
+            *candidate_resume_ready_conditions(),
+            *candidate_eligibility_conditions(),
+        ]
+        from_tables = (
             select(CandidateJobScore)
             .join(
                 CandidateRaw,
                 CandidateRaw.candidate_id == CandidateJobScore.candidate_id,
             )
-            .where(
-                CandidateJobScore.job_id == job_id,
-                CandidateJobScore.overall_score.is_not(None),
-                *candidate_eligibility_conditions(),
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
             )
         )
 
         if min_score is not None:
-            query = query.where(effective_score >= min_score)
+            ranking_filters.append(effective_score >= min_score)
+
+        query = from_tables.where(*ranking_filters)
 
         sort_column_map = {
             "overall_score": effective_score,
@@ -170,16 +211,25 @@ class FinalScoringService:
             "experience_score": CandidateJobScore.experience_score,
         }
         sort_column = sort_column_map.get(sort_by, effective_score)
-        query = query.order_by(
-            sort_column.desc() if sort_order == "desc" else sort_column.asc()
+        offset = (page - 1) * page_size
+        count_query = select(func.count()).select_from(
+            query.with_only_columns(CandidateJobScore.id)
+            .order_by(None)
+            .subquery()
+        )
+        total = (await self.db.execute(count_query)).scalar_one()
+        page_query = (
+            query.order_by(
+                sort_column.desc() if sort_order == "desc" else sort_column.asc(),
+                CandidateJobScore.candidate_id.asc(),
+                CandidateJobScore.id.asc(),
+            )
+            .offset(offset)
+            .limit(page_size)
         )
 
-        count_result = await self.db.execute(query)
-        all_matching = count_result.scalars().all()
-        total = len(all_matching)
-
-        offset = (page - 1) * page_size
-        paginated = all_matching[offset : offset + page_size]
+        page_result = await self.db.execute(page_query)
+        paginated = page_result.scalars().all()
 
         results = [
             {

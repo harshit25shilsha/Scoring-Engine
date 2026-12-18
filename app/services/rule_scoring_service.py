@@ -1,9 +1,11 @@
+import asyncio
 import json
 import math
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -37,9 +39,15 @@ from app.services.job_eligibility import is_job_posted
 from app.services.candidate_eligibility import (
     candidate_eligibility_conditions,
     candidate_eligibility_sql,
+    candidate_resume_ready_conditions,
+    candidate_resume_ready_sql,
+    is_candidate_resume_ready,
     is_candidate_eligible,
 )
 from app.core.cache import invalidate_ranked_candidates_cache
+from app.observability.metrics import record_rule_score_batch
+
+RULE_SCORE_WRITE_BATCH_SIZE = 500
 
 
 class RuleScoringService:
@@ -53,9 +61,16 @@ class RuleScoringService:
         if not await is_job_posted(self.db, job_id):
             return {"job_id": job_id, "status": "job_not_eligible"}
 
+        if not job_raw.jd_processed:
+            return {"job_id": job_id, "status": "job_not_ready"}
+
         job_processed = await self.db.get(JobProcessed, job_id)
 
-        if job_processed is None or not job_processed.structured_json:
+        if (
+            job_processed is None
+            or job_processed.parse_status != "STRUCTURED"
+            or not job_processed.structured_json
+        ):
             return {"job_id": job_id, "status": "job_not_ready"}
 
         job_structured = json.loads(job_processed.structured_json)
@@ -68,7 +83,16 @@ class RuleScoringService:
             )
             .where(
                 ResumeProcessed.structured_json.is_not(None),
+                *candidate_resume_ready_conditions(),
                 *candidate_eligibility_conditions(),
+                ~exists(
+                    select(CandidateJobScore.id).where(
+                        CandidateJobScore.job_id == job_id,
+                        CandidateJobScore.candidate_id
+                        == ResumeProcessed.candidate_id,
+                        CandidateJobScore.rule_score.is_not(None),
+                    )
+                ),
             )
         )
         resumes = result.scalars().all()
@@ -77,6 +101,7 @@ class RuleScoringService:
         candidates_result = await self.db.execute(
             select(CandidateRaw).where(
                 CandidateRaw.candidate_id.in_(candidate_ids),
+                CandidateRaw.resume_processed.is_(True),
                 *candidate_eligibility_conditions(),
             )
         )
@@ -87,6 +112,17 @@ class RuleScoringService:
         similarities_by_candidate = await self._fetch_bulk_similarities(job_processed.embedding)
 
         scored, skipped = 0, 0
+        pending_scores = []
+
+        async def persist_pending_scores() -> None:
+            nonlocal scored, skipped
+            if not pending_scores:
+                return
+            batch = pending_scores[:]
+            pending_scores.clear()
+            persisted = await self._persist_score_batch(batch)
+            scored += persisted
+            skipped += len(batch) - persisted
 
         for resume in resumes:
             candidate_id_for_log = resume.candidate_id
@@ -102,20 +138,27 @@ class RuleScoringService:
                     similarity_to_percentage(raw_similarity) if raw_similarity is not None else None
                 )
 
-                pair_scored = await self._score_pair(
+                score_values = await self._score_pair(
                     candidate_raw, resume, job_raw, job_processed, job_structured, embedding_sim_pct
                 )
-                if pair_scored:
-                    scored += 1
-                else:
-                    skipped += 1
-            except Exception as e:
+            except SQLAlchemyError:
                 await self.db.rollback()
+                raise
+            except Exception as e:
                 logger.error(
                     f"[rule-score] candidate={candidate_id_for_log} job={job_id} failed: {e}"
                 )
                 skipped += 1
+                continue
 
+            if score_values is not None:
+                pending_scores.append(score_values)
+                if len(pending_scores) >= RULE_SCORE_WRITE_BATCH_SIZE:
+                    await persist_pending_scores()
+            else:
+                skipped += 1
+
+        await persist_pending_scores()
         logger.info(f"[rule-score] job={job_id} scored={scored} skipped={skipped}")
         await invalidate_ranked_candidates_cache(job_id)
         return {"job_id": job_id, "status": "completed", "scored": scored, "skipped": skipped}
@@ -138,6 +181,7 @@ class RuleScoringService:
             FROM resume_processed rp
             JOIN candidate_raw cr ON cr.candidate_id = rp.candidate_id
             WHERE rp.structured_json IS NOT NULL
+              AND {candidate_resume_ready_sql('cr', 'rp')}
               AND rp.embedding IS NOT NULL
               AND {candidate_eligibility_sql('cr')}
         """)
@@ -146,9 +190,11 @@ class RuleScoringService:
 
     async def _score_pair(
         self, candidate_raw, resume, job_raw, job_processed, job_structured, embedding_sim_pct
-    ) -> bool:
+    ) -> dict | None:
         if not await is_candidate_eligible(self.db, candidate_raw.candidate_id):
-            return False
+            return None
+        if not await is_candidate_resume_ready(self.db, candidate_raw.candidate_id):
+            return None
 
         candidate_structured = json.loads(resume.structured_json)
         resume_text = resume.cleaned_text or resume.resume_text or ""
@@ -163,7 +209,7 @@ class RuleScoringService:
             job_structured.get("required_skills"),
             job_structured.get("preferred_skills"),
         )
-        semantic_matches, text_evidence, search_evidence = self._semantic_skill_evidence(
+        semantic_matches, text_evidence, search_evidence = await self._semantic_skill_evidence(
             candidate_skills, job_skills, resume_text
         )
 
@@ -292,25 +338,25 @@ class RuleScoringService:
         rule_score = combine_weighted_scores(active_dimensions)
 
         if not await is_candidate_eligible(self.db, candidate_raw.candidate_id):
-            return False
+            return None
 
-        await self._upsert_score(
-            candidate_id=candidate_raw.candidate_id,
-            job_id=job_raw.job_id,
-            rule_score=round(rule_score, 2),
-            skills_score=skills_result["score"],
-            experience_score=exp_score,
-            education_score=edu_score,
-            location_score=loc_score,
-            embedding_similarity=embedding_sim_pct,
-            matched_skills=skills_result["matched"],
-            missing_skills=skills_result["missing"],
-            evidence=json.dumps(evidence),
-        )
-        return True
+        return {
+            "candidate_id": candidate_raw.candidate_id,
+            "job_id": job_raw.job_id,
+            "rule_score": round(rule_score, 2),
+            "skills_score": skills_result["score"],
+            "experience_score": exp_score,
+            "education_score": edu_score,
+            "location_score": loc_score,
+            "embedding_similarity": embedding_sim_pct,
+            "matched_skills": json.dumps(skills_result["matched"]),
+            "missing_skills": json.dumps(skills_result["missing"]),
+            "evidence": json.dumps(evidence),
+            "generated_at": datetime.now(timezone.utc),
+        }
 
     @staticmethod
-    def _semantic_skill_evidence(
+    async def _semantic_skill_evidence(
         candidate_skills: list[str], job_skills: list[str], resume_text: str
     ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, Any]]]:
         if not job_skills:
@@ -331,7 +377,10 @@ class RuleScoringService:
         if not spans or not texts:
             return {}, {}, {}
 
-        vectors = EmbeddingService().generate_batch(texts)
+        vectors = await asyncio.to_thread(
+            EmbeddingService().generate_batch,
+            texts,
+        )
         vector_by_text = dict(zip(texts, vectors))
 
         def similarity(left: list[float], right: list[float]) -> float:
@@ -381,51 +430,65 @@ class RuleScoringService:
 
         return semantic_matches, text_evidence, search_evidence
 
-    async def _upsert_score(
-        self, candidate_id, job_id, rule_score, skills_score,
-        experience_score, education_score, location_score,
-        embedding_similarity, matched_skills, missing_skills, evidence,
-    ):
-        result = await self.db.execute(
-            select(CandidateJobScore).where(
-                CandidateJobScore.candidate_id == candidate_id,
-                CandidateJobScore.job_id == job_id,
+    async def _persist_score_batch(self, score_values: list[dict]) -> int:
+        try:
+            candidate_ids = [row["candidate_id"] for row in score_values]
+            result = await self.db.execute(
+                select(CandidateJobScore).where(
+                    CandidateJobScore.job_id == score_values[0]["job_id"],
+                    CandidateJobScore.candidate_id.in_(candidate_ids),
+                )
             )
-        )
-        existing = result.scalar_one_or_none()
-        now = datetime.now(timezone.utc)
+            existing_by_candidate = {}
+            duplicate_candidates = set()
+            for score in result.scalars().all():
+                if score.candidate_id in existing_by_candidate:
+                    duplicate_candidates.add(score.candidate_id)
+                existing_by_candidate[score.candidate_id] = score
 
-        if existing:
-            existing.rule_score = rule_score
-            existing.overall_score = None
-            existing.semantic_score = None
-            existing.skills_score = skills_score
-            existing.experience_score = experience_score
-            existing.education_score = education_score
-            existing.location_score = location_score
-            existing.embedding_similarity = embedding_similarity
-            existing.matched_skills = json.dumps(matched_skills)
-            existing.missing_skills = json.dumps(missing_skills)
-            existing.evidence = evidence
-            existing.strengths = None
-            existing.weaknesses = None
-            existing.recommendation = None
-            existing.llm_reviewed = False
-            existing.score_source = None
-            existing.generated_at = now
-        else:
-            self.db.add(CandidateJobScore(
-                candidate_id=candidate_id,
-                job_id=job_id,
-                rule_score=rule_score,
-                skills_score=skills_score,
-                experience_score=experience_score,
-                education_score=education_score,
-                location_score=location_score,
-                embedding_similarity=embedding_similarity,
-                matched_skills=json.dumps(matched_skills),
-                missing_skills=json.dumps(missing_skills),
-                evidence=evidence,
-                generated_at=now,
-            ))
-        await self.db.commit()
+            persisted = 0
+            for values in score_values:
+                if values["candidate_id"] in duplicate_candidates:
+                    logger.error(
+                        "[rule-score] duplicate score rows found for "
+                        f"candidate/job={values['candidate_id']}/{values['job_id']}"
+                    )
+                    continue
+                existing = existing_by_candidate.get(values["candidate_id"])
+                if existing is not None and existing.rule_score is not None:
+                    continue
+                if existing is None:
+                    self.db.add(CandidateJobScore(**values))
+                else:
+                    for field in (
+                        "rule_score",
+                        "skills_score",
+                        "experience_score",
+                        "education_score",
+                        "location_score",
+                        "embedding_similarity",
+                        "matched_skills",
+                        "missing_skills",
+                        "evidence",
+                        "generated_at",
+                    ):
+                        setattr(existing, field, values[field])
+                    existing.overall_score = None
+                    existing.semantic_score = None
+                    existing.strengths = None
+                    existing.weaknesses = None
+                    existing.recommendation = None
+                    existing.llm_reviewed = False
+                    existing.score_source = None
+                persisted += 1
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception(
+                "[rule-score] batch score persistence failed for "
+                f"job={score_values[0]['job_id']} batch_size={len(score_values)}"
+            )
+            raise
+        if persisted:
+            record_rule_score_batch(persisted)
+        return persisted

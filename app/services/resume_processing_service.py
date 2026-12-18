@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
@@ -6,12 +7,14 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.logging import logger
+from app.core.cache import invalidate_ranked_candidates_cache
 from app.database.models import CandidateRaw, ResumeProcessed
 from app.embeddings.embedding_service import EmbeddingService
 from app.llm.resume_extractor import ResumeExtractor
 from app.parsers.resume_parser import extract_text, UnsupportedResumeFormat
 from app.parsers.text_cleaner import clean_text
-from app.services.s3_service import S3Service
+from app.repositories.postgres.score_invalidation import invalidate_candidate_scores
+from app.services.s3_service import S3ObjectNotFoundError, S3Service
 from app.utils.hashing import hash_content
 from app.services.processing_claim_service import (
     ProcessingClaimLost,
@@ -65,6 +68,7 @@ class ResumeProcessingService:
             existing
             and existing.resume_hash == content_hash
             and existing.structured_json
+            and existing.parse_status == "STRUCTURED"
         ):
             logger.info(f"[resume] candidate={candidate_id} unchanged, skipping")
             await self._mark_candidate_processed(candidate_id, True, claim_owner)
@@ -73,7 +77,7 @@ class ResumeProcessingService:
         structured = None
         structured_error = None
         try:
-            structured = self.extractor.extract(cleaned)
+            structured = await asyncio.to_thread(self.extractor.extract, cleaned)
         except Exception as e:
             structured_error = str(e)
             logger.error(f"[groq] structuring failed for candidate={candidate_id}: {e}")
@@ -81,7 +85,10 @@ class ResumeProcessingService:
         embedding_vector = None
         if structured:
             try:
-                embedding_vector = self.embedder.generate(cleaned)
+                embedding_vector = await asyncio.to_thread(
+                    self.embedder.generate,
+                    cleaned,
+                )
             except Exception as e:
                 logger.error(f"[embeddings] failed for candidate={candidate_id}: {e}")
 
@@ -146,7 +153,11 @@ class ResumeProcessingService:
             if candidate is None:
                 return {"candidate_id": candidate_id, "status": "not_found"}
 
-            fetched = self.fetch_and_clean_sync(candidate.resume_file_url, candidate.resume_file_name)
+            fetched = await asyncio.to_thread(
+                self.fetch_and_clean_sync,
+                candidate.resume_file_url,
+                candidate.resume_file_name,
+            )
             return await self.structure_and_store(
                 candidate_id,
                 fetched["raw_text"],
@@ -159,47 +170,117 @@ class ResumeProcessingService:
             logger.warning(f"[resume] candidate={candidate_id} processing claim was lost")
             return {"candidate_id": candidate_id, "status": "claim_lost"}
 
+        except S3ObjectNotFoundError as e:
+            return await self.record_source_missing(candidate_id, owner_id, e)
+
         except UnsupportedResumeFormat as e:
-            if await refresh_resume_claims(self.db, [candidate_id], owner_id) == 0:
-                logger.warning(
-                    f"[resume] candidate={candidate_id} processing claim was lost"
-                )
-                return {"candidate_id": candidate_id, "status": "claim_lost"}
-            await self._store_result(
-                candidate_id=candidate_id, resume_text=None, cleaned_text=None,
-                structured_json=None, embedding=None, resume_hash=None,
-                parse_status="UNSUPPORTED_FORMAT", parse_error=str(e),
-            )
-            await self._mark_candidate_processed(
+            return await self.record_unsupported_format(
                 candidate_id,
-                False,
-                claim_owner=owner_id,
+                owner_id,
+                e,
             )
-            logger.warning(f"[resume] candidate={candidate_id} unsupported format: {e}")
-            return {"candidate_id": candidate_id, "status": "unsupported_format"}
 
         except Exception as e:
-            if await refresh_resume_claims(
-                self.db, [candidate_id], owner_id
-            ) == 0:
-                logger.warning(
-                    f"[resume] candidate={candidate_id} processing claim was lost"
-                )
-                return {"candidate_id": candidate_id, "status": "claim_lost"}
-            await self._store_result(
-                candidate_id=candidate_id, resume_text=None, cleaned_text=None,
-                structured_json=None, embedding=None, resume_hash=None,
-                parse_status="FAILED", parse_error=str(e),
-            )
-            await self._mark_candidate_processed(
+            return await self.record_processing_failure(
                 candidate_id,
-                False,
-                claim_owner=owner_id,
+                owner_id,
+                e,
             )
-            logger.error(f"[resume] candidate={candidate_id} failed: {e}")
-            return {"candidate_id": candidate_id, "status": "failed", "error": str(e)}
         finally:
             await release_resume_claim(self.db, candidate_id, owner_id)
+
+    async def record_source_missing(
+        self,
+        candidate_id: int,
+        claim_owner: str,
+        error: Exception | str,
+    ) -> dict:
+        return await self._record_processing_error(
+            candidate_id,
+            claim_owner,
+            error,
+            parse_status="SOURCE_MISSING",
+            candidate_processed=True,
+            status="source_missing",
+        )
+
+    async def record_unsupported_format(
+        self,
+        candidate_id: int,
+        claim_owner: str,
+        error: Exception | str,
+    ) -> dict:
+        return await self._record_processing_error(
+            candidate_id,
+            claim_owner,
+            error,
+            parse_status="UNSUPPORTED_FORMAT",
+            candidate_processed=True,
+            status="unsupported_format",
+        )
+
+    async def record_processing_failure(
+        self,
+        candidate_id: int,
+        claim_owner: str,
+        error: Exception | str,
+    ) -> dict:
+        return await self._record_processing_error(
+            candidate_id,
+            claim_owner,
+            error,
+            parse_status="FAILED",
+            candidate_processed=False,
+            status="failed",
+        )
+
+    async def _record_processing_error(
+        self,
+        candidate_id: int,
+        claim_owner: str,
+        error: Exception | str,
+        *,
+        parse_status: str,
+        candidate_processed: bool,
+        status: str,
+    ) -> dict:
+        if await refresh_resume_claims(
+            self.db,
+            [candidate_id],
+            claim_owner,
+        ) == 0:
+            logger.warning(
+                f"[resume] candidate={candidate_id} processing claim was lost"
+            )
+            return {"candidate_id": candidate_id, "status": "claim_lost"}
+
+        error_message = str(error)
+        await self._store_result(
+            candidate_id=candidate_id,
+            resume_text=None,
+            cleaned_text=None,
+            structured_json=None,
+            embedding=None,
+            resume_hash=None,
+            parse_status=parse_status,
+            parse_error=error_message,
+        )
+        await self._mark_candidate_processed(
+            candidate_id,
+            candidate_processed,
+            claim_owner=claim_owner,
+        )
+
+        log = logger.warning if candidate_processed else logger.error
+        log(
+            f"[resume] candidate={candidate_id} status={status}: "
+            f"{error_message}"
+        )
+        return {
+            "candidate_id": candidate_id,
+            "status": status,
+            "error": error_message,
+        }
 
     async def _store_result(
         self, candidate_id, resume_text, cleaned_text, structured_json,
@@ -207,6 +288,11 @@ class ResumeProcessingService:
     ):
         existing = await self.db.get(ResumeProcessed, candidate_id)
         now = datetime.now(timezone.utc)
+        processing_result_changed = (
+            existing is None
+            or existing.structured_json != structured_json
+            or existing.parse_status != parse_status
+        )
 
         if existing:
             existing.resume_text = resume_text
@@ -223,7 +309,15 @@ class ResumeProcessingService:
                 structured_json=structured_json, embedding=embedding, resume_hash=resume_hash,
                 parse_status=parse_status, parse_error=parse_error, processed_at=now,
             ))
+
+        affected_job_ids = []
+        if processing_result_changed:
+            affected_job_ids = await invalidate_candidate_scores(
+                self.db, [candidate_id]
+            )
         await self.db.commit()
+        for job_id in affected_job_ids:
+            await invalidate_ranked_candidates_cache(job_id)
 
     async def _mark_candidate_processed(
         self,

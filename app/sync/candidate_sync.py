@@ -1,15 +1,24 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from app.config import settings
 from app.utils.timezone_utils import to_mysql_naive
 from app.config.logging import logger
 from app.database.mysql import MySQLSessionLocal
 from app.database.postgres import PostgresSessionLocal
-from app.repositories.mysql.candidate_repository import CandidateRepository as MySQLCandidateRepo
+from app.repositories.mysql.candidate_repository import (
+    DEFAULT_SYNC_PAGE_SIZE,
+    CandidateRepository as MySQLCandidateRepo,
+)
 from app.repositories.postgres.candidate_repository import CandidateRepository as PGCandidateRepo
 from app.repositories.postgres.sync_repository import SyncRepository
 from app.core.cache import invalidate_ranked_candidates_cache
+from app.observability.metrics import record_sync
 
 ENTITY_NAME = "candidate"
+STATUS_ENTITY_NAME = "candidate_status"
+SOURCE_ID_RECONCILIATION_ENTITY_NAME = "candidate_source_id_reconciliation"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+SYNC_PAGE_SIZE = DEFAULT_SYNC_PAGE_SIZE
 
 
 class CandidateSyncService:
@@ -45,6 +54,39 @@ class CandidateSyncService:
         )
         return len(affected_job_ids)
 
+    async def _reconcile_missing_source_ids(
+        self, mysql_repo: MySQLCandidateRepo, pg_repo: PGCandidateRepo
+    ) -> tuple[int, int]:
+        after_candidate_id = None
+        scanned_count = 0
+        missing_count = 0
+        batch_size = settings.SOURCE_ID_RECONCILIATION_BATCH_SIZE
+
+        while True:
+            candidate_ids = await pg_repo.get_candidate_id_page(
+                after_candidate_id, batch_size
+            )
+            if not candidate_ids:
+                break
+
+            source_ids = await mysql_repo.get_existing_ids(candidate_ids)
+            missing_ids = sorted(set(candidate_ids) - source_ids)
+            if missing_ids:
+                missing_count += len(missing_ids)
+                logger.warning(
+                    f"[candidate source reconciliation] source rows missing "
+                    f"from MySQL count={len(missing_ids)} ids={missing_ids}"
+                )
+
+            scanned_count += len(candidate_ids)
+            after_candidate_id = candidate_ids[-1]
+
+        logger.info(
+            f"[candidate source reconciliation] scanned={scanned_count} "
+            f"missing={missing_count}; no PostgreSQL records were changed"
+        )
+        return scanned_count, missing_count
+
     async def run_initial_migration(self) -> int:
         async with MySQLSessionLocal() as mysql_db, PostgresSessionLocal() as pg_db:
             mysql_repo = MySQLCandidateRepo(mysql_db)
@@ -55,9 +97,11 @@ class CandidateSyncService:
             candidates = await mysql_repo.get_all_active()
             count = await pg_repo.upsert_many(candidates)
             await self._reconcile_active_statuses(mysql_repo, pg_repo)
+            await sync_repo.update_last_sync_time(STATUS_ENTITY_NAME, start_time)
             await sync_repo.update_last_sync_time(ENTITY_NAME, start_time)
 
             logger.info(f"[candidate initial migration] synced={count}")
+            record_sync("candidate", count)
             return count
 
     async def run_incremental_sync(self) -> int:
@@ -67,14 +111,87 @@ class CandidateSyncService:
             sync_repo = SyncRepository(pg_db)
             
             last_sync = await sync_repo.get_last_sync_time(ENTITY_NAME) or EPOCH
-            last_sync = to_mysql_naive(last_sync)
-            
+            since = to_mysql_naive(
+                last_sync - timedelta(minutes=settings.SYNC_OVERLAP_MINUTES)
+            )
             start_time = datetime.now(timezone.utc)
 
-            candidates = await mysql_repo.get_updated_since(last_sync)
-            count = await pg_repo.upsert_many(candidates)
-            await self._reconcile_active_statuses(mysql_repo, pg_repo)
+            count = 0
+            rows_seen = 0
+            after_updated_at = None
+            after_candidate_id = None
+            while True:
+                candidates = await mysql_repo.get_updated_since(
+                    since,
+                    after_updated_at=after_updated_at,
+                    after_candidate_id=after_candidate_id,
+                    limit=SYNC_PAGE_SIZE,
+                )
+                if not candidates:
+                    break
+
+                last_row = candidates[-1]
+                page_updated_at = last_row.get("updated_at")
+                page_candidate_id = last_row.get("candidate_id")
+                if not isinstance(page_updated_at, datetime) or page_candidate_id is None:
+                    raise ValueError(
+                        "Incremental candidate row is missing updated_at or candidate_id"
+                    )
+                page_cursor = (page_updated_at, int(page_candidate_id))
+                if (
+                    after_updated_at is not None
+                    and after_candidate_id is not None
+                    and page_cursor <= (
+                        after_updated_at,
+                        after_candidate_id,
+                    )
+                ):
+                    raise ValueError("Incremental candidate page cursor did not advance")
+
+                rows_seen += len(candidates)
+                count += await pg_repo.upsert_many(candidates)
+                after_updated_at, after_candidate_id = page_cursor
+
+            status_last_sync = await sync_repo.get_last_sync_time(STATUS_ENTITY_NAME)
+            if self._reconciliation_due(
+                status_last_sync,
+                start_time,
+                settings.STATUS_RECONCILIATION_INTERVAL_HOURS,
+            ):
+                await self._reconcile_active_statuses(mysql_repo, pg_repo)
+                await sync_repo.update_last_sync_time(STATUS_ENTITY_NAME, start_time)
+
             await sync_repo.update_last_sync_time(ENTITY_NAME, start_time)
 
-            logger.info(f"[candidate incremental sync] since={last_sync} synced={count}")
+            source_id_last_sync = await sync_repo.get_last_sync_time(
+                SOURCE_ID_RECONCILIATION_ENTITY_NAME
+            )
+            if self._reconciliation_due(
+                source_id_last_sync,
+                start_time,
+                settings.SOURCE_ID_RECONCILIATION_INTERVAL_HOURS,
+            ):
+                await self._reconcile_missing_source_ids(mysql_repo, pg_repo)
+                await sync_repo.update_last_sync_time(
+                    SOURCE_ID_RECONCILIATION_ENTITY_NAME,
+                    datetime.now(timezone.utc),
+                )
+
+            logger.info(
+                f"[candidate incremental sync] since={since} "
+                f"rows_seen={rows_seen} changed={count}"
+            )
+            record_sync("candidate", count)
             return count
+
+    @staticmethod
+    def _reconciliation_due(
+        last_sync: datetime | None, now: datetime, interval_hours: int
+    ) -> bool:
+        if last_sync is None:
+            return True
+        if last_sync.tzinfo is None:
+            last_sync = last_sync.replace(tzinfo=timezone.utc)
+        return (
+            now - last_sync
+        ).total_seconds() >= interval_hours * 3600

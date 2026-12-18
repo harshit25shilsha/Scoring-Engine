@@ -1,21 +1,31 @@
 import asyncio
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 
+from app.config import settings
 from app.config.logging import logger
 from app.core.execution_lock import (
     ExecutionLockBusy,
     ExecutionLockUnavailable,
     run_with_execution_lock,
 )
+from app.core.scoring_concurrency import scoring_job_semaphore
 from app.database.models import WorkflowRun
 from app.database.mysql import mysql_engine
 from app.database.postgres import PostgresSessionLocal, postgres_engine
+from app.observability.metrics import (
+    record_workflow,
+    set_process_role,
+    set_queue_depth,
+    start_worker_metrics_server,
+    stop_metrics_server,
+)
 from app.services.workflow_dispatcher import (
     WorkflowPermanentlyFailed,
     execute_workflow,
@@ -41,7 +51,43 @@ class WorkflowLeaseLost(Exception):
     pass
 
 
-_worker_task: asyncio.Task | None = None
+_worker_tasks: set[asyncio.Task] = set()
+_last_queue_metrics_update = 0.0
+_QUEUE_METRICS_REFRESH_SECONDS = 10
+
+
+def _execution_lock_name(workflow_type: str, payload: dict[str, Any]) -> str:
+    if workflow_type.startswith("sync_"):
+        return "source_sync"
+    if workflow_type in {
+        "generate_rule_score",
+        "generate_semantic_score",
+        "finalize_score",
+        "rescore_job",
+    } and payload.get("job_id") is not None:
+        return f"scoring_job_{payload['job_id']}"
+    if workflow_type == "process_resume" and payload.get("candidate_id") is not None:
+        return f"resume_candidate_{payload['candidate_id']}"
+    if workflow_type == "process_job" and payload.get("job_id") is not None:
+        return f"process_job_{payload['job_id']}"
+    return f"workflow_{workflow_type}"
+
+
+async def _refresh_queue_metrics() -> None:
+    global _last_queue_metrics_update
+    now = time.monotonic()
+    if now - _last_queue_metrics_update < _QUEUE_METRICS_REFRESH_SECONDS:
+        return
+    _last_queue_metrics_update = now
+    async with PostgresSessionLocal() as db:
+        result = await db.execute(
+            select(WorkflowRun.status, func.count())
+            .where(WorkflowRun.status.in_(("queued", "running")))
+            .group_by(WorkflowRun.status)
+        )
+        depth_by_status = dict(result.all())
+    set_queue_depth("queued", int(depth_by_status.get("queued", 0)))
+    set_queue_depth("running", int(depth_by_status.get("running", 0)))
 
 
 async def _claim_next_run() -> ClaimedWorkflowRun | None:
@@ -133,10 +179,24 @@ async def _renew_lease(run_id: UUID, lease_token: UUID) -> None:
 async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
     async def execute() -> Any:
         await _mark_attempt_started(claim.run_id, claim.lease_token)
+        if claim.workflow_type in {
+            "generate_rule_score",
+            "generate_semantic_score",
+            "finalize_score",
+            "rescore_job",
+        }:
+            async with scoring_job_semaphore():
+                return await execute_workflow(
+                    claim.workflow_type,
+                    claim.payload,
+                )
         return await execute_workflow(claim.workflow_type, claim.payload)
 
     operation_task = asyncio.create_task(
-        run_with_execution_lock(execute),
+        run_with_execution_lock(
+            execute,
+            lock_name=_execution_lock_name(claim.workflow_type, claim.payload),
+        ),
         name=f"workflow-run-{claim.run_id}",
     )
     heartbeat_task = asyncio.create_task(
@@ -173,7 +233,7 @@ async def _complete_run(
                 WorkflowRun.lease_token == lease_token,
             )
             .values(
-                status="succeeded",
+                status=_terminal_run_status(result),
                 result=jsonable_encoder(result),
                 error=None,
                 completed_at=datetime.now(timezone.utc),
@@ -184,6 +244,12 @@ async def _complete_run(
         if update_result.rowcount != 1:
             raise WorkflowLeaseLost(f"Workflow run {run_id} is no longer owned.")
         await db.commit()
+
+
+def _terminal_run_status(result: Any) -> str:
+    if isinstance(result, dict) and result.get("status") == "partial":
+        return "partial"
+    return "succeeded"
 
 
 async def _requeue_run(
@@ -248,20 +314,32 @@ async def _fail_or_retry(
 
 
 async def _process_run(claim: ClaimedWorkflowRun) -> None:
+    started_at = time.perf_counter()
+    outcome = "error"
     try:
         result = await _run_with_lease(claim)
         await _complete_run(claim.run_id, claim.lease_token, result)
+        result_status = result.get("status") if isinstance(result, dict) else None
+        outcome = (
+            "partial"
+            if result_status == "partial"
+            else "skipped"
+            if isinstance(result_status, str) and result_status.startswith("skipped")
+            else "succeeded"
+        )
         logger.info(
-            f"[workflow-queue] completed run={claim.run_id} "
+            f"[workflow-queue] {outcome} run={claim.run_id} "
             f"type={claim.workflow_type}"
         )
     except ExecutionLockBusy:
+        outcome = "busy"
         await _requeue_run(
             claim.run_id,
             claim.lease_token,
             delay_seconds=_LOCK_BUSY_RETRY_SECONDS,
         )
     except ExecutionLockUnavailable as exc:
+        outcome = "coordination_unavailable"
         logger.warning(
             f"[workflow-queue] coordination unavailable for run={claim.run_id}: {exc}"
         )
@@ -272,6 +350,7 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
             error=str(exc),
         )
     except WorkflowPermanentlyFailed as exc:
+        outcome = "failed"
         await _fail_or_retry(
             claim.run_id,
             claim.lease_token,
@@ -280,8 +359,10 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
         )
         logger.error(f"[workflow-queue] permanently failed run={claim.run_id}: {exc}")
     except WorkflowLeaseLost:
+        outcome = "lease_lost"
         logger.exception("[workflow-queue] lost lease for run={}", claim.run_id)
     except asyncio.CancelledError:
+        outcome = "cancelled"
         await _requeue_run(
             claim.run_id,
             claim.lease_token,
@@ -295,11 +376,21 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
             f"type={claim.workflow_type}"
         )
         await _fail_or_retry(claim.run_id, claim.lease_token, exc)
+    finally:
+        record_workflow(
+            claim.workflow_type,
+            outcome,
+            time.perf_counter() - started_at,
+        )
 
 
-async def _worker_loop() -> None:
+async def _worker_loop(worker_id: int) -> None:
     while True:
         try:
+            try:
+                await _refresh_queue_metrics()
+            except Exception:
+                logger.exception("[workflow-queue] queue metrics refresh failed")
             claim = await _claim_next_run()
             if claim is None:
                 await asyncio.sleep(_POLL_INTERVAL_SECONDS)
@@ -308,33 +399,51 @@ async def _worker_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("[workflow-queue] worker loop failed")
+            logger.exception(f"[workflow-queue] worker={worker_id} loop failed")
             await asyncio.sleep(_ERROR_RETRY_INTERVAL_SECONDS)
 
 
 def start_workflow_worker() -> None:
-    global _worker_task
-    if _worker_task is not None and not _worker_task.done():
+    global _worker_tasks
+    if any(not task.done() for task in _worker_tasks):
         return
-    _worker_task = asyncio.create_task(_worker_loop(), name="workflow-queue-worker")
-    logger.info("[workflow-queue] worker started")
+    _worker_tasks = {
+        asyncio.create_task(
+            _worker_loop(worker_id),
+            name=f"workflow-queue-worker-{worker_id}",
+        )
+        for worker_id in range(settings.WORKFLOW_WORKER_CONCURRENCY)
+    }
+    logger.info(
+        f"[workflow-queue] workers started "
+        f"count={settings.WORKFLOW_WORKER_CONCURRENCY}"
+    )
 
 
 async def stop_workflow_worker() -> None:
-    global _worker_task
-    if _worker_task is None:
+    global _worker_tasks
+    if not _worker_tasks:
         return
-    _worker_task.cancel()
-    await asyncio.gather(_worker_task, return_exceptions=True)
-    _worker_task = None
+    for task in _worker_tasks:
+        task.cancel()
+    await asyncio.gather(*_worker_tasks, return_exceptions=True)
+    _worker_tasks.clear()
     logger.info("[workflow-queue] worker stopped")
 
 
 async def run_workflow_worker_process() -> None:
     logger.info("[workflow-queue] standalone worker started")
+    set_process_role("worker")
+    metrics_server = None
     try:
-        await _worker_loop()
+        metrics_server = start_worker_metrics_server()
+        start_workflow_worker()
+        await asyncio.gather(*_worker_tasks)
     finally:
+        await stop_workflow_worker()
+        if metrics_server is not None:
+            server, thread = metrics_server
+            stop_metrics_server(server, thread)
         await postgres_engine.dispose()
         await mysql_engine.dispose()
 

@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
@@ -14,7 +15,7 @@ from app.services.candidate_eligibility import (
     candidate_resume_ready_conditions,
 )
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
-
+from app.observability.metrics import record_ranking_query
 
 class FinalScoringService:
     def __init__(self, db: AsyncSession):
@@ -72,6 +73,7 @@ class FinalScoringService:
                 *candidate_resume_ready_conditions(),
                 *candidate_eligibility_conditions(),
             )
+            .with_for_update(of=CandidateJobScore, skip_locked=True)
         )
         scores = result.scalars().all()
 
@@ -217,6 +219,7 @@ class FinalScoringService:
             .order_by(None)
             .subquery()
         )
+        query_started = time.perf_counter() 
         total = (await self.db.execute(count_query)).scalar_one()
         page_query = (
             query.order_by(
@@ -230,6 +233,7 @@ class FinalScoringService:
 
         page_result = await self.db.execute(page_query)
         paginated = page_result.scalars().all()
+        record_ranking_query(time.perf_counter() - query_started)
 
         results = [
             {

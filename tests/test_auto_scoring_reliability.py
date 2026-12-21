@@ -103,14 +103,16 @@ async def test_partial_semantic_cycle_still_finalizes_completed_pairs():
 
 @pytest.mark.asyncio
 async def test_rule_scoring_flush_counts_persisted_scores_without_error(monkeypatch):
-    job = SimpleNamespace(jd_processed=True)
+    job = SimpleNamespace(jd_processed=True, last_synced_at=None)
     processed_job = SimpleNamespace(
         parse_status="STRUCTURED",
         structured_json="{}",
         embedding=None,
+        processed_at=None,
+        jd_hash=None,
     )
-    resume = SimpleNamespace(candidate_id=1)
-    candidate = SimpleNamespace(candidate_id=1)
+    resume = SimpleNamespace(candidate_id=1, processed_at=None, resume_hash=None)
+    candidate = SimpleNamespace(candidate_id=1, last_synced_at=None)
     resume_result = SimpleNamespace(
         scalars=lambda: SimpleNamespace(all=lambda: [resume])
     )
@@ -152,8 +154,11 @@ async def test_rule_persistence_does_not_reset_completed_score(monkeypatch):
     result = SimpleNamespace(
         scalars=lambda: SimpleNamespace(all=lambda: [existing])
     )
+    eligible_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [1])
+    )
     db = SimpleNamespace(
-        execute=AsyncMock(return_value=result),
+        execute=AsyncMock(side_effect=[eligible_result, result]),
         commit=AsyncMock(),
         rollback=AsyncMock(),
     )
@@ -213,21 +218,34 @@ async def test_failed_llm_review_gets_fallback_and_completes_ready_pair(monkeypa
             scalars=lambda: SimpleNamespace(all=lambda: rows)
         )
 
+    class VersionRow(tuple):
+        def __new__(cls, candidate_id, last_synced_at, processed_at, resume_hash):
+            return super().__new__(
+                cls, (candidate_id, last_synced_at, processed_at, resume_hash)
+            )
+
+        candidate_id = property(lambda self: self[0])
+
     db = SimpleNamespace(
         get=AsyncMock(
             side_effect=[
-                SimpleNamespace(jd_processed=True),
+                SimpleNamespace(jd_processed=True, last_synced_at=None),
                 SimpleNamespace(
                     parse_status="STRUCTURED",
                     structured_json="{}",
+                    processed_at=None,
+                    jd_hash=None,
                 ),
             ]
         ),
         execute=AsyncMock(side_effect=[
             scalar_result([pending]),
+            SimpleNamespace(all=lambda: [VersionRow(3, None, None, None)]),
             scalar_result([resume]),
             SimpleNamespace(scalar_one_or_none=lambda: claimed),
             scalar_result([fallback]),
+            SimpleNamespace(one_or_none=lambda: (None, None, None)),
+            SimpleNamespace(one_or_none=lambda: (None, None, None)),
             SimpleNamespace(scalar_one=lambda: 0),
         ]),
         commit=AsyncMock(),
@@ -383,3 +401,41 @@ async def test_scoring_cycle_respects_configured_concurrency(monkeypatch):
     assert result["status"] == "completed"
     assert result["jobs_processed"] == 6
     assert maximum_active == 3
+
+def test_groq_slot_waits_for_next_window_when_over_limit(monkeypatch):
+    from app.core import groq_rate_limit
+
+    clock = [30.0]
+    sleeps = []
+    entries = []
+
+    class FakeRedis:
+        def eval(self, script, numkeys, key, limit, member):
+            now_ms = int(clock[0] * 1000)
+            entries[:] = [
+                (score, existing_member)
+                for score, existing_member in entries
+                if score > now_ms - 60_000
+            ]
+            if len(entries) < int(limit):
+                entries.append((now_ms, member))
+                return [1, 0]
+            oldest = min(score for score, _ in entries)
+            return [0, max(1, oldest + 60_000 - now_ms)]
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(groq_rate_limit, "_sync_redis", FakeRedis())
+    monkeypatch.setattr(
+        groq_rate_limit,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], sleep=fake_sleep),
+    )
+    monkeypatch.setattr(groq_rate_limit.settings, "GROQ_MAX_REQUESTS_PER_MINUTE", 2)
+
+    for _ in range(3):
+        groq_rate_limit.wait_for_groq_slot()
+
+    assert len(sleeps) == 1

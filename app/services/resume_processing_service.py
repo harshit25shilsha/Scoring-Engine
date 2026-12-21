@@ -41,11 +41,18 @@ class ResumeProcessingService:
         Call via asyncio.to_thread() for concurrent execution across candidates.
         Raises UnsupportedResumeFormat or generic Exception on failure.
         """
-        file_bytes = self.s3.download_file(resume_file_url)
+        file_bytes, source_fingerprint = self.s3.download_file_with_fingerprint(
+            resume_file_url
+        )
         content_hash = hash_content(file_bytes)
         raw_text = extract_text(file_bytes, resume_file_name)
         cleaned = clean_text(raw_text)
-        return {"raw_text": raw_text, "cleaned_text": cleaned, "content_hash": content_hash}
+        return {
+            "raw_text": raw_text,
+            "cleaned_text": cleaned,
+            "content_hash": content_hash,
+            "source_fingerprint": source_fingerprint,
+        }
 
     # ---------- Phase 2: Groq-dependent, must stay serialized/rate-limited ----------
 
@@ -56,6 +63,7 @@ class ResumeProcessingService:
         cleaned: str,
         content_hash: str,
         *,
+        source_fingerprint: str | None = None,
         claim_owner: str | None = None,
     ) -> dict:
         if claim_owner is not None and await refresh_resume_claims(
@@ -70,6 +78,9 @@ class ResumeProcessingService:
             and existing.structured_json
             and existing.parse_status == "STRUCTURED"
         ):
+            if existing.resume_source_fingerprint != source_fingerprint:
+                existing.resume_source_fingerprint = source_fingerprint
+                await self.db.commit()
             logger.info(f"[resume] candidate={candidate_id} unchanged, skipping")
             await self._mark_candidate_processed(candidate_id, True, claim_owner)
             return {"candidate_id": candidate_id, "status": "unchanged"}
@@ -104,6 +115,7 @@ class ResumeProcessingService:
             structured_json=json.dumps(structured) if structured else None,
             embedding=embedding_vector,
             resume_hash=content_hash,
+            source_fingerprint=source_fingerprint,
             parse_status="STRUCTURED" if structured else "PARSED_ONLY",
             parse_error=structured_error,
         )
@@ -163,6 +175,7 @@ class ResumeProcessingService:
                 fetched["raw_text"],
                 fetched["cleaned_text"],
                 fetched["content_hash"],
+                source_fingerprint=fetched.get("source_fingerprint"),
                 claim_owner=owner_id,
             )
 
@@ -262,6 +275,7 @@ class ResumeProcessingService:
             structured_json=None,
             embedding=None,
             resume_hash=None,
+            source_fingerprint=None,
             parse_status=parse_status,
             parse_error=error_message,
         )
@@ -284,7 +298,8 @@ class ResumeProcessingService:
 
     async def _store_result(
         self, candidate_id, resume_text, cleaned_text, structured_json,
-        embedding, resume_hash, parse_status, parse_error
+        embedding, resume_hash, parse_status, parse_error,
+        source_fingerprint=None,
     ):
         existing = await self.db.get(ResumeProcessed, candidate_id)
         now = datetime.now(timezone.utc)
@@ -292,6 +307,7 @@ class ResumeProcessingService:
             existing is None
             or existing.structured_json != structured_json
             or existing.parse_status != parse_status
+            or existing.resume_hash != resume_hash
         )
 
         if existing:
@@ -300,6 +316,7 @@ class ResumeProcessingService:
             existing.structured_json = structured_json
             existing.embedding = embedding
             existing.resume_hash = resume_hash
+            existing.resume_source_fingerprint = source_fingerprint
             existing.parse_status = parse_status
             existing.parse_error = parse_error
             existing.processed_at = now
@@ -307,6 +324,7 @@ class ResumeProcessingService:
             self.db.add(ResumeProcessed(
                 candidate_id=candidate_id, resume_text=resume_text, cleaned_text=cleaned_text,
                 structured_json=structured_json, embedding=embedding, resume_hash=resume_hash,
+                resume_source_fingerprint=source_fingerprint,
                 parse_status=parse_status, parse_error=parse_error, processed_at=now,
             ))
 

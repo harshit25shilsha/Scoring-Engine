@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.observability.metrics import record_score_invalidation
 from app.database.models import CandidateJobScore
 
 
@@ -36,7 +37,7 @@ async def _invalidate_scores(
     if not affected_job_ids:
         return []
 
-    await db.execute(
+    update_result = await db.execute(
         update(CandidateJobScore)
         .where(condition)
         .values(
@@ -59,4 +60,5 @@ async def _invalidate_scores(
             generated_at=None,
         )
     )
+    record_score_invalidation(max(update_result.rowcount or 0, 0))
     return affected_job_ids

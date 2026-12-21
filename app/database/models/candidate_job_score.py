@@ -1,4 +1,4 @@
-from sqlalchemy import Integer, Float, Text, DateTime, Boolean, String
+from sqlalchemy import Integer, Float, Text, DateTime, Boolean, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -41,3 +41,9 @@ class CandidateJobScore(Base):
     llm_reviewed: Mapped[bool] = mapped_column(Boolean ,default= False)
     
     generated_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    
+    __table_args__ = (
+        UniqueConstraint(
+            "candidate_id", "job_id", name="uq_candidate_job_scores_candidate_job"
+        ),
+    )

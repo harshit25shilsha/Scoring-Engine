@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Sequence
 
-from sqlalchemy import DateTime, bindparam, delete, select, text
+from sqlalchemy import DateTime, bindparam, delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -214,6 +214,53 @@ class JobRepository:
         query = query.limit(limit)
         result = await self.db.execute(query)
         return [int(job_id) for job_id in result.scalars().all()]
+
+    async def get_existing_ids(self, job_ids: Sequence[int]) -> set[int]:
+        if not job_ids:
+            return set()
+        result = await self.db.execute(
+            select(JobRaw.job_id).where(JobRaw.job_id.in_(job_ids))
+        )
+        return {int(job_id) for job_id in result.scalars().all()}
+
+    async def get_source_missing_ids(self, job_ids: Sequence[int]) -> set[int]:
+        if not job_ids:
+            return set()
+        result = await self.db.execute(
+            select(JobRaw.job_id).where(
+                JobRaw.job_id.in_(job_ids),
+                JobRaw.sync_status == "SOURCE_MISSING",
+            )
+        )
+        return {int(job_id) for job_id in result.scalars().all()}
+
+    async def mark_source_missing(self, job_ids: Sequence[int]) -> list[int]:
+        if not job_ids:
+            return []
+
+        try:
+            result = await self.db.execute(
+                update(JobRaw)
+                .where(
+                    JobRaw.job_id.in_(job_ids),
+                    JobRaw.sync_status != "SOURCE_MISSING",
+                )
+                .values(job_status=False, sync_status="SOURCE_MISSING")
+                .returning(JobRaw.job_id)
+            )
+            changed_job_ids = sorted(result.scalars().all())
+            if changed_job_ids:
+                await self.db.execute(
+                    delete(JobStatusRetention).where(
+                        JobStatusRetention.job_id.in_(changed_job_ids)
+                    )
+                )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception("[job sync] failed to soft-deactivate missing source rows")
+            raise
+        return changed_job_ids
 
     async def update_posting_statuses(self, statuses: Sequence[dict]) -> list[int]:
         if not statuses:

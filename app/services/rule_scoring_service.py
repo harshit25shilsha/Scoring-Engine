@@ -41,14 +41,12 @@ from app.services.candidate_eligibility import (
     candidate_eligibility_sql,
     candidate_resume_ready_conditions,
     candidate_resume_ready_sql,
-    is_candidate_resume_ready,
-    is_candidate_eligible,
 )
 from app.core.cache import invalidate_ranked_candidates_cache
 from app.observability.metrics import record_rule_score_batch
 
 RULE_SCORE_WRITE_BATCH_SIZE = 500
-
+RULE_SCORE_PAGE_SIZE = RULE_SCORE_WRITE_BATCH_SIZE
 
 class RuleScoringService:
     def __init__(self, db: AsyncSession):
@@ -75,90 +73,113 @@ class RuleScoringService:
 
         job_structured = json.loads(job_processed.structured_json)
 
-        result = await self.db.execute(
-            select(ResumeProcessed)
-            .join(
-                CandidateRaw,
-                CandidateRaw.candidate_id == ResumeProcessed.candidate_id,
-            )
-            .where(
-                ResumeProcessed.structured_json.is_not(None),
-                *candidate_resume_ready_conditions(),
-                *candidate_eligibility_conditions(),
-                ~exists(
-                    select(CandidateJobScore.id).where(
-                        CandidateJobScore.job_id == job_id,
-                        CandidateJobScore.candidate_id
-                        == ResumeProcessed.candidate_id,
-                        CandidateJobScore.rule_score.is_not(None),
-                    )
-                ),
-            )
-        )
-        resumes = result.scalars().all()
-
-        candidate_ids = [r.candidate_id for r in resumes]
-        candidates_result = await self.db.execute(
-            select(CandidateRaw).where(
-                CandidateRaw.candidate_id.in_(candidate_ids),
-                CandidateRaw.resume_processed.is_(True),
-                *candidate_eligibility_conditions(),
-            )
-        )
-        candidates_by_id = {c.candidate_id: c for c in candidates_result.scalars().all()}
-
-        # Bulk, Postgres-native similarity for ALL candidates in one query,
-        # instead of one Python cosine_similarity() call per candidate.
+        # Bulk, Postgres-native similarity for ALL candidates in one query.
         similarities_by_candidate = await self._fetch_bulk_similarities(job_processed.embedding)
-
+        
+        job_version = (
+            job_raw.last_synced_at,
+            job_processed.processed_at,
+            job_processed.jd_hash,
+        )
         scored, skipped = 0, 0
-        pending_scores = []
+        after_candidate_id = None
 
-        async def persist_pending_scores() -> None:
-            nonlocal scored, skipped
-            if not pending_scores:
-                return
-            batch = pending_scores[:]
-            pending_scores.clear()
-            persisted = await self._persist_score_batch(batch)
-            scored += persisted
-            skipped += len(batch) - persisted
-
-        for resume in resumes:
-            candidate_id_for_log = resume.candidate_id
-            candidate_raw = candidates_by_id.get(resume.candidate_id)
-
-            if candidate_raw is None:
-                skipped += 1
-                continue
-
-            try:
-                raw_similarity = similarities_by_candidate.get(resume.candidate_id)
-                embedding_sim_pct = (
-                    similarity_to_percentage(raw_similarity) if raw_similarity is not None else None
+        while True:
+            page_query = (
+                select(ResumeProcessed)
+                .join(
+                    CandidateRaw,
+                    CandidateRaw.candidate_id == ResumeProcessed.candidate_id,
                 )
-
-                score_values = await self._score_pair(
-                    candidate_raw, resume, job_raw, job_processed, job_structured, embedding_sim_pct
+                .where(
+                    ResumeProcessed.structured_json.is_not(None),
+                    *candidate_resume_ready_conditions(),
+                    *candidate_eligibility_conditions(),
+                    ~exists(
+                        select(CandidateJobScore.id).where(
+                            CandidateJobScore.job_id == job_id,
+                            CandidateJobScore.candidate_id
+                            == ResumeProcessed.candidate_id,
+                            CandidateJobScore.rule_score.is_not(None),
+                        )
+                    ),
                 )
-            except SQLAlchemyError:
-                await self.db.rollback()
-                raise
-            except Exception as e:
-                logger.error(
-                    f"[rule-score] candidate={candidate_id_for_log} job={job_id} failed: {e}"
+            )
+            if after_candidate_id is not None:
+                page_query = page_query.where(
+                    ResumeProcessed.candidate_id > after_candidate_id
                 )
-                skipped += 1
-                continue
+            result = await self.db.execute(
+                page_query.order_by(ResumeProcessed.candidate_id).limit(
+                    RULE_SCORE_PAGE_SIZE
+                )
+            )
+            resumes = result.scalars().all()
+            if not resumes:
+                break
+            after_candidate_id = resumes[-1].candidate_id
 
-            if score_values is not None:
-                pending_scores.append(score_values)
-                if len(pending_scores) >= RULE_SCORE_WRITE_BATCH_SIZE:
-                    await persist_pending_scores()
-            else:
-                skipped += 1
+            candidates_result = await self.db.execute(
+                select(CandidateRaw).where(
+                    CandidateRaw.candidate_id.in_([r.candidate_id for r in resumes]),
+                    CandidateRaw.resume_processed.is_(True),
+                    *candidate_eligibility_conditions(),
+                )
+            )
+            candidates_by_id = {
+                c.candidate_id: c for c in candidates_result.scalars().all()
+            }
 
-        await persist_pending_scores()
+            pending_scores = []
+            input_versions: dict[int, tuple] = {}
+            for resume in resumes:
+                candidate_raw = candidates_by_id.get(resume.candidate_id)
+                if candidate_raw is None:
+                    skipped += 1
+                    continue
+
+                try:
+                    raw_similarity = similarities_by_candidate.get(resume.candidate_id)
+                    embedding_sim_pct = (
+                        similarity_to_percentage(raw_similarity)
+                        if raw_similarity is not None else None
+                    )
+                    score_values = await self._score_pair(
+                        candidate_raw, resume, job_raw, job_processed,
+                        job_structured, embedding_sim_pct,
+                    )
+                except SQLAlchemyError:
+                    await self.db.rollback()
+                    raise
+                except Exception as e:
+                    logger.error(
+                        f"[rule-score] candidate={resume.candidate_id} job={job_id} failed: {e}"
+                    )
+                    skipped += 1
+                    continue
+
+                if score_values is not None:
+                    pending_scores.append(score_values)
+                    input_versions[resume.candidate_id] = (
+                        candidate_raw.last_synced_at,
+                        resume.processed_at,
+                        resume.resume_hash,
+                    )
+                else:
+                    skipped += 1
+
+            if pending_scores:
+                persisted = await self._persist_score_batch(
+                    pending_scores,
+                    input_versions=input_versions,
+                    job_version=job_version,
+                )
+                scored += persisted
+                skipped += len(pending_scores) - persisted
+
+            if len(resumes) < RULE_SCORE_PAGE_SIZE:
+                break
+
         logger.info(f"[rule-score] job={job_id} scored={scored} skipped={skipped}")
         await invalidate_ranked_candidates_cache(job_id)
         return {"job_id": job_id, "status": "completed", "scored": scored, "skipped": skipped}
@@ -191,10 +212,6 @@ class RuleScoringService:
     async def _score_pair(
         self, candidate_raw, resume, job_raw, job_processed, job_structured, embedding_sim_pct
     ) -> dict | None:
-        if not await is_candidate_eligible(self.db, candidate_raw.candidate_id):
-            return None
-        if not await is_candidate_resume_ready(self.db, candidate_raw.candidate_id):
-            return None
 
         candidate_structured = json.loads(resume.structured_json)
         resume_text = resume.cleaned_text or resume.resume_text or ""
@@ -337,9 +354,6 @@ class RuleScoringService:
 
         rule_score = combine_weighted_scores(active_dimensions)
 
-        if not await is_candidate_eligible(self.db, candidate_raw.candidate_id):
-            return None
-
         return {
             "candidate_id": candidate_raw.candidate_id,
             "job_id": job_raw.job_id,
@@ -430,12 +444,94 @@ class RuleScoringService:
 
         return semantic_matches, text_evidence, search_evidence
 
-    async def _persist_score_batch(self, score_values: list[dict]) -> int:
+
+    async def _changed_inputs(
+        self,
+        job_id: int,
+        candidate_ids: list[int],
+        input_versions: dict[int, tuple],
+        job_version: tuple,
+    ) -> set[int]:
+        """Candidate IDs whose job or resume inputs changed since they were read."""
+        job_row = (
+            await self.db.execute(
+                select(
+                    JobRaw.last_synced_at,
+                    JobProcessed.processed_at,
+                    JobProcessed.jd_hash,
+                )
+                .join(JobProcessed, JobProcessed.job_id == JobRaw.job_id)
+                .where(JobRaw.job_id == job_id)
+                .with_for_update(read=True)
+            )
+        ).one_or_none()
+        if job_row is None or tuple(job_row) != job_version:
+            return set(candidate_ids)
+
+        rows = await self.db.execute(
+            select(
+                CandidateRaw.candidate_id,
+                CandidateRaw.last_synced_at,
+                ResumeProcessed.processed_at,
+                ResumeProcessed.resume_hash,
+            )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
+            .where(CandidateRaw.candidate_id.in_(candidate_ids))
+            .with_for_update(read=True)
+        )
+        current = {row[0]: tuple(row[1:]) for row in rows.all()}
+        return {
+            cid for cid in candidate_ids
+            if current.get(cid) != input_versions.get(cid)
+        }
+
+    async def _persist_score_batch(self, score_values: list[dict], *, input_versions: dict[int, tuple] | None = None, job_version: tuple | None = None) -> int:
+        job_id = score_values[0]["job_id"]
+        batch_size = len(score_values)
         try:
+            # One eligibility recheck per batch, right before writing.
+            eligible_result = await self.db.execute(
+                select(CandidateRaw.candidate_id)
+                .join(
+                    ResumeProcessed,
+                    ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+                )
+                .where(
+                    CandidateRaw.candidate_id.in_(
+                        [row["candidate_id"] for row in score_values]
+                    ),
+                    *candidate_resume_ready_conditions(),
+                    *candidate_eligibility_conditions(),
+                )
+            )
+            eligible_ids = set(eligible_result.scalars().all())
+            score_values = [
+                row for row in score_values if row["candidate_id"] in eligible_ids
+            ]
+            if input_versions is not None and job_version is not None and score_values:
+                changed = await self._changed_inputs(
+                    job_id,
+                    [row["candidate_id"] for row in score_values],
+                    input_versions,
+                    job_version,
+                )
+                if changed:
+                    logger.warning(
+                        f"[rule-score] job={job_id} dropping {len(changed)} pair(s) "
+                        "whose inputs changed during scoring"
+                    )
+                    score_values = [
+                        row for row in score_values
+                        if row["candidate_id"] not in changed
+                    ]
+
             candidate_ids = [row["candidate_id"] for row in score_values]
             result = await self.db.execute(
                 select(CandidateJobScore).where(
-                    CandidateJobScore.job_id == score_values[0]["job_id"],
+                    CandidateJobScore.job_id == job_id,
                     CandidateJobScore.candidate_id.in_(candidate_ids),
                 )
             )
@@ -485,8 +581,8 @@ class RuleScoringService:
         except Exception:
             await self.db.rollback()
             logger.exception(
-                "[rule-score] batch score persistence failed for "
-                f"job={score_values[0]['job_id']} batch_size={len(score_values)}"
+                f"[rule-score] batch score persistence failed for job={job_id} "
+                f"batch_size={batch_size}"
             )
             raise
         if persisted:

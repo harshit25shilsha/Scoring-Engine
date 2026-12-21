@@ -34,10 +34,13 @@ class Settings(BaseSettings):
 
     # Scheduler
     SYNC_INTERVAL_MINUTES: int = 5
+    SYNC_FRESHNESS_TARGET_MINUTES: int = Field(default=10, gt=0)
     SYNC_OVERLAP_MINUTES: int = Field(default=5, ge=0)
     STATUS_RECONCILIATION_INTERVAL_HOURS: int = Field(default=24, gt=0)
     SOURCE_ID_RECONCILIATION_INTERVAL_HOURS: int = Field(default=24, gt=0)
     SOURCE_ID_RECONCILIATION_BATCH_SIZE: int = Field(default=500, gt=0)
+    RESUME_S3_RECONCILIATION_INTERVAL_HOURS: int = Field(default=24, gt=0)
+    S3_HEAD_CHECK_CONCURRENCY: int = Field(default=20, ge=1)
     PROCESSING_CLAIM_TIMEOUT_MINUTES: int = Field(default=30, gt=0)
     WORKFLOW_WORKER_ENABLED: bool = True
     WORKFLOW_SCHEDULER_ENABLED: bool = False
@@ -54,6 +57,7 @@ class Settings(BaseSettings):
 
     # Groq
     GROQ_API_KEY: str = ""
+    GROQ_MAX_REQUESTS_PER_MINUTE: int = Field(default=0, ge=0)
     
     MYSQL_TIMEZONE: str = "Asia/Kolkata"
     

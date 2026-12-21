@@ -58,6 +58,12 @@ SYNC_LAST_SUCCESS = Gauge(
     ("entity", "process_role"),
     registry=REGISTRY,
 )
+SYNC_FRESHNESS_TARGET = Gauge(
+    "scoring_engine_sync_freshness_target_seconds",
+    "Configured target maximum sync age.",
+    ("entity", "process_role"),
+    registry=REGISTRY,
+)
 RULE_SCORE_BATCHES = Counter(
     "scoring_engine_rule_score_batches_total",
     "Persisted batches of deterministic rule scores.",
@@ -89,6 +95,24 @@ CACHE_INVALIDATIONS = Counter(
     registry=REGISTRY,
 )
 
+WORKFLOW_QUEUE_WAIT = Histogram(
+    "scoring_engine_workflow_queue_wait_seconds",
+    "Time from enqueue to first claim by a worker.",
+    ("workflow_type", "process_role"),
+    registry=REGISTRY,
+)
+SCORE_ROWS_INVALIDATED = Counter(
+    "scoring_engine_score_rows_invalidated_total",
+    "Score rows reset by source or processing changes.",
+    ("process_role",),
+    registry=REGISTRY,
+)
+RANKING_QUERY_DURATION = Histogram(
+    "scoring_engine_ranking_query_duration_seconds",
+    "Ranked-candidate count plus page query duration (cache misses only).",
+    ("process_role",),
+    registry=REGISTRY,
+)
 
 def set_process_role(role: str) -> None:
     global _PROCESS_ROLE
@@ -112,6 +136,9 @@ def record_pipeline_stage(stage: str, outcome: str, duration_seconds: float) -> 
 def record_sync(entity: str, rows_changed: int) -> None:
     SYNC_ROWS_CHANGED.labels(entity, _PROCESS_ROLE).inc(rows_changed)
     SYNC_LAST_SUCCESS.labels(entity, _PROCESS_ROLE).set(time.time())
+    SYNC_FRESHNESS_TARGET.labels(entity, _PROCESS_ROLE).set(
+        settings.SYNC_FRESHNESS_TARGET_MINUTES * 60
+    )
 
 
 def record_rule_score_batch(rows: int) -> None:
@@ -128,6 +155,17 @@ def record_cache_invalidation(succeeded: bool) -> None:
     outcome = "success" if succeeded else "failure"
     CACHE_INVALIDATIONS.labels(outcome, _PROCESS_ROLE).inc()
 
+def record_queue_wait(workflow_type: str, wait_seconds: float) -> None:
+    WORKFLOW_QUEUE_WAIT.labels(workflow_type, _PROCESS_ROLE).observe(wait_seconds)
+
+
+def record_score_invalidation(rows: int) -> None:
+    if rows > 0:
+        SCORE_ROWS_INVALIDATED.labels(_PROCESS_ROLE).inc(rows)
+
+
+def record_ranking_query(duration_seconds: float) -> None:
+    RANKING_QUERY_DURATION.labels(_PROCESS_ROLE).observe(duration_seconds)
 
 def metrics_payload() -> tuple[bytes, str]:
     return generate_latest(REGISTRY), CONTENT_TYPE_LATEST

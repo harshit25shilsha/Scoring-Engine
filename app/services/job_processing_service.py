@@ -8,11 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.logging import logger
 from app.database.models import JobRaw, JobProcessed
+from app.core.cache import invalidate_ranked_candidates_cache
 from app.embeddings.embedding_service import EmbeddingService
 from app.llm.jd_extractor import JDExtractor
 from app.parsers.text_cleaner import clean_text
 from app.utils.hashing import hash_text
 from app.services.job_eligibility import is_job_posted
+from app.repositories.postgres.score_invalidation import invalidate_job_scores
 from app.services.processing_claim_service import (
     ProcessingClaimLost,
     claim_job,
@@ -154,6 +156,14 @@ class JobProcessingService:
     ):
         existing = await self.db.get(JobProcessed, job_id)
         now = datetime.now(timezone.utc)
+        processing_result_changed = (
+            existing is None
+            or existing.structured_json != structured_json
+            or existing.embedding != embedding
+            or existing.jd_hash != jd_hash
+            or existing.parse_status != parse_status
+            or existing.skills_extraction_uncertain != skills_extraction_uncertain
+        )
 
         if existing:
             existing.cleaned_jd = cleaned_jd
@@ -176,7 +186,12 @@ class JobProcessingService:
                 skills_extraction_uncertain=skills_extraction_uncertain,
                 processed_at=now,
             ))
+        affected_job_ids = []
+        if processing_result_changed:
+            affected_job_ids = await invalidate_job_scores(self.db, [job_id])
         await self.db.commit()
+        for affected_job_id in affected_job_ids:
+            await invalidate_ranked_candidates_cache(affected_job_id)
 
     async def _mark_job_processed(
         self,

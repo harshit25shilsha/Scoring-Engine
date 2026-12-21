@@ -207,14 +207,16 @@ async def test_status_snapshot_failure_or_incomplete_rows_do_not_update_postgres
     service = JobSyncService()
 
     failing_mysql_repo = SimpleNamespace(
-        get_all_posting_statuses=AsyncMock(side_effect=RuntimeError("source unavailable"))
+        get_posting_statuses_page=AsyncMock(
+            side_effect=RuntimeError("source unavailable")
+        )
     )
     with pytest.raises(RuntimeError, match="source unavailable"):
         await service._reconcile_posting_statuses(failing_mysql_repo, pg_repo)
     pg_repo.update_posting_statuses.assert_not_awaited()
 
     incomplete_mysql_repo = SimpleNamespace(
-        get_all_posting_statuses=AsyncMock(return_value=[
+        get_posting_statuses_page=AsyncMock(return_value=[
         {"job_id": 101, "jobs_posted_status": "POSTED"},
         ])
     )
@@ -255,13 +257,18 @@ async def test_job_status_snapshot_runs_on_reconciliation_cadence(monkeypatch):
         async def get_updated_statuses_since(self, since, **kwargs):
             return []
 
-        async def get_all_posting_statuses(self):
+        async def get_posting_statuses_page(self, after_id, limit):
+            if after_id is not None:
+                return []
             calls.append("status_snapshot")
             return [{
                 "job_id": 101,
                 "job_status": 1,
                 "jobs_posted_status": "POSTED",
             }]
+            
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
     class FakePostgresRepository:
         def __init__(self, db):
@@ -281,6 +288,9 @@ async def test_job_status_snapshot_runs_on_reconciliation_cadence(monkeypatch):
             ]
             calls.append("status_update")
             return []
+
+        async def get_source_missing_ids(self, job_ids):
+            return set()
 
     class FakeRetentionService:
         def __init__(self, db):
@@ -342,9 +352,15 @@ async def test_job_source_id_reconciliation_reports_missing_ids_only(monkeypatch
             assert limit == 2
             return self.pages[after_job_id]
 
+        async def mark_source_missing(self, job_ids):
+            return []
+
     class FakeMySQLRepository:
         async def get_existing_ids(self, job_ids):
             return {job_id for job_id in job_ids if job_id != 102}
+        
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
     warnings = []
     monkeypatch.setattr(job_sync.settings, "SOURCE_ID_RECONCILIATION_BATCH_SIZE", 2)
@@ -388,6 +404,9 @@ async def test_job_incremental_sync_runs_source_reconciliation_when_due(monkeypa
         async def get_existing_ids(self, job_ids):
             calls.append(tuple(job_ids))
             return set(job_ids)
+        
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
     class FakePostgresRepository:
         def __init__(self, db):
@@ -397,6 +416,12 @@ async def test_job_incremental_sync_runs_source_reconciliation_when_due(monkeypa
             if after_job_id is None:
                 return [107]
             return []
+
+        async def mark_source_missing(self, job_ids):
+            return []
+
+        async def get_source_missing_ids(self, job_ids):
+            return set()
 
     class FakeRetentionService:
         def __init__(self, db):
@@ -437,6 +462,7 @@ async def test_job_incremental_sync_runs_source_reconciliation_when_due(monkeypa
     assert FakeSyncRepository.markers[
         job_sync.SOURCE_ID_RECONCILIATION_ENTITY_NAME
     ] == first_marker
+    
 
 
 @pytest.mark.asyncio
@@ -607,12 +633,13 @@ async def test_job_location_change_invalidates_scores_without_reprocessing(monke
 @pytest.mark.asyncio
 async def test_reconciliation_invalidates_rankings_for_changed_status(monkeypatch):
     mysql_repo = SimpleNamespace(
-        get_all_posting_statuses=AsyncMock(return_value=[
-            {
+        get_posting_statuses_page=AsyncMock(side_effect=[
+            [{
                 "job_id": 101,
                 "job_status": 1,
                 "jobs_posted_status": "EXPIRED",
-            },
+            }],
+            [],
         ])
     )
     pg_repo = SimpleNamespace(update_posting_statuses=AsyncMock(return_value=[101]))

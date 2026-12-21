@@ -212,6 +212,7 @@ class BatchProcessingService:
                             fetched["raw_text"],
                             fetched["cleaned_text"],
                             fetched["content_hash"],
+                            source_fingerprint=fetched.get("source_fingerprint"),
                             claim_owner=owner_id,
                         )
                         status = outcome.get("status")

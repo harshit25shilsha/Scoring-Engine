@@ -25,11 +25,14 @@ from app.observability.metrics import (
     set_queue_depth,
     start_worker_metrics_server,
     stop_metrics_server,
+    record_queue_wait,
 )
 from app.services.workflow_dispatcher import (
     WorkflowPermanentlyFailed,
     execute_workflow,
 )
+
+
 
 _POLL_INTERVAL_SECONDS = 1
 _ERROR_RETRY_INTERVAL_SECONDS = 5
@@ -123,13 +126,17 @@ async def _claim_next_run() -> ClaimedWorkflowRun | None:
             run.lease_expires_at = None
             await db.commit()
             return None
-
+        
+        first_claim = run.started_at is None
+        wait_seconds = max((now - run.created_at).total_seconds(), 0.0)
         lease_token = uuid4()
         run.status = "running"
         run.started_at = run.started_at or now
         run.lease_token = lease_token
         run.lease_expires_at = now + timedelta(seconds=_LEASE_SECONDS)
         await db.commit()
+        if first_claim:
+            record_queue_wait(run.workflow_type, wait_seconds)
         return ClaimedWorkflowRun(
             run_id=run.id,
             workflow_type=run.workflow_type,

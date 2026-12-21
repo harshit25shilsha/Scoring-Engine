@@ -64,8 +64,8 @@ def test_embedding_matches_use_the_configured_normalized_key_and_keep_span():
     assert result["matched"] == [requirement]
     assert result["evidence"][requirement] == span
 
-
-def test_embedding_evidence_obeys_configured_threshold_and_records_nearest_span(monkeypatch):
+@pytest.mark.asyncio
+async def test_embedding_evidence_obeys_configured_threshold_and_records_nearest_span(monkeypatch):
     vectors = {
         "Business analysis": [0.9, 0.1],
         "Requirements analysis": [1.0, 0.0],
@@ -80,7 +80,7 @@ def test_embedding_evidence_obeys_configured_threshold_and_records_nearest_span(
     monkeypatch.setattr(settings, "SKILL_MATCH_SIMILARITY_THRESHOLD", 0.85)
     monkeypatch.setattr(settings, "SKILL_EVIDENCE_SIMILARITY_THRESHOLD", 0.85)
 
-    matches, evidence, searches = rule_scoring_service.RuleScoringService._semantic_skill_evidence(
+    matches, evidence, searches = await rule_scoring_service.RuleScoringService._semantic_skill_evidence(
         ["Business analysis"],
         ["Requirements analysis"],
         "Interviewed users and documented needs.",

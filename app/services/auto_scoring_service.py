@@ -29,46 +29,60 @@ class AutoScoringService:
         self.final_service = FinalScoringService(db)
 
     async def find_jobs_needing_scoring(self, limit: int) -> list[int]:
+        # Filter to ready jobs and ready candidates first, then count per job.
+        # Replaces the jobs_raw x resume_processed CROSS JOIN over all jobs.
         query = text(f"""
-            SELECT jr.job_id,
-                   COALESCE(unscored.remaining, 0) + COALESCE(never_scored.missing, 0) AS total_remaining
-            FROM jobs_raw jr
-            JOIN job_processed jp ON jp.job_id = jr.job_id
-            LEFT JOIN (
-                SELECT job_id, COUNT(*) AS remaining
-                FROM candidate_job_scores
-                JOIN candidate_raw cr ON cr.candidate_id = candidate_job_scores.candidate_id
+            WITH ready_jobs AS (
+                SELECT jr.job_id
+                FROM jobs_raw jr
+                JOIN job_processed jp ON jp.job_id = jr.job_id
+                WHERE jr.jd_processed = true
+                  AND jp.parse_status = 'STRUCTURED'
+                  AND jp.structured_json IS NOT NULL
+                  AND jr.job_status IS TRUE
+                  AND jr.jobs_posted_status = 'POSTED'
+            ),
+            ready_candidates AS (
+                SELECT cr.candidate_id
+                FROM candidate_raw cr
                 JOIN resume_processed rp ON rp.candidate_id = cr.candidate_id
-                WHERE candidate_job_scores.overall_score IS NULL
-                  AND {candidate_eligibility_sql('cr')}
-                  AND {candidate_resume_ready_sql('cr', 'rp')}
-                GROUP BY job_id
-            ) unscored ON unscored.job_id = jr.job_id
-            LEFT JOIN (
-                SELECT jr2.job_id, COUNT(rp.candidate_id) AS missing
-                FROM jobs_raw jr2
-                CROSS JOIN resume_processed rp
-                JOIN candidate_raw cr ON cr.candidate_id = rp.candidate_id
                 WHERE rp.structured_json IS NOT NULL
                   AND {candidate_eligibility_sql('cr')}
                   AND {candidate_resume_ready_sql('cr', 'rp')}
-                  AND NOT EXISTS (
-                      SELECT 1 FROM candidate_job_scores cjs
-                      WHERE cjs.job_id = jr2.job_id AND cjs.candidate_id = rp.candidate_id
-                  )
-                GROUP BY jr2.job_id
-            ) never_scored ON never_scored.job_id = jr.job_id
-            WHERE jr.jd_processed = true
-              AND jp.parse_status = 'STRUCTURED'
-              AND jp.structured_json IS NOT NULL
-              AND jr.job_status IS TRUE
-              AND jr.jobs_posted_status = 'POSTED'
-              AND (COALESCE(unscored.remaining, 0) + COALESCE(never_scored.missing, 0)) > 0
-            ORDER BY total_remaining ASC
+            ),
+            unscored AS (
+                SELECT cjs.job_id, COUNT(*) AS remaining
+                FROM candidate_job_scores cjs
+                JOIN ready_candidates rc ON rc.candidate_id = cjs.candidate_id
+                WHERE cjs.job_id IN (SELECT job_id FROM ready_jobs)
+                  AND cjs.overall_score IS NULL
+                GROUP BY cjs.job_id
+            ),
+            has_row AS (
+                SELECT cjs.job_id, COUNT(DISTINCT cjs.candidate_id) AS scored_pairs
+                FROM candidate_job_scores cjs
+                JOIN ready_candidates rc ON rc.candidate_id = cjs.candidate_id
+                WHERE cjs.job_id IN (SELECT job_id FROM ready_jobs)
+                GROUP BY cjs.job_id
+            ),
+            totals AS (
+                SELECT rj.job_id,
+                       COALESCE(u.remaining, 0)
+                       + ((SELECT COUNT(*) FROM ready_candidates)
+                          - COALESCE(h.scored_pairs, 0)) AS total_remaining
+                FROM ready_jobs rj
+                LEFT JOIN unscored u ON u.job_id = rj.job_id
+                LEFT JOIN has_row h ON h.job_id = rj.job_id
+            )
+            SELECT job_id, total_remaining
+            FROM totals
+            WHERE total_remaining > 0
+            ORDER BY total_remaining ASC, job_id ASC
             LIMIT :limit
         """)
         result = await self.db.execute(query, {"limit": limit})
         return [row[0] for row in result.all()]
+        
 
     async def run_scoring_cycle(self) -> dict:
         if not has_sufficient_budget():

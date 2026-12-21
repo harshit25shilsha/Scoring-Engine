@@ -5,6 +5,7 @@ from botocore.exceptions import ClientError
 
 from app.config import settings
 from app.config.logging import logger
+from app.utils.hashing import hash_text
 
 
 class S3ObjectNotFoundError(FileNotFoundError):
@@ -39,6 +40,55 @@ class S3Service:
                     f"S3 object not found bucket={bucket} key={key}"
                 ) from e
             raise
+
+    def download_file_with_fingerprint(
+        self, resume_file_url: str
+    ) -> tuple[bytes, str]:
+        bucket, key = self._extract_location(
+            resume_file_url,
+            default_bucket=self.bucket,
+        )
+        try:
+            response = self.client.get_object(Bucket=bucket, Key=key)
+            return response["Body"].read(), self._object_fingerprint(response)
+        except ClientError as e:
+            logger.error(
+                f"[s3] failed to download bucket={bucket} key={key}: {e}"
+            )
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code in {"NoSuchKey", "NotFound", "404"}:
+                raise S3ObjectNotFoundError(
+                    f"S3 object not found bucket={bucket} key={key}"
+                ) from e
+            raise
+
+    def get_file_fingerprint(self, resume_file_url: str) -> str:
+        bucket, key = self._extract_location(
+            resume_file_url,
+            default_bucket=self.bucket,
+        )
+        try:
+            response = self.client.head_object(Bucket=bucket, Key=key)
+            return self._object_fingerprint(response)
+        except ClientError as e:
+            logger.error(f"[s3] failed to inspect bucket={bucket} key={key}: {e}")
+            error_code = e.response.get("Error", {}).get("Code")
+            if error_code in {"NoSuchKey", "NotFound", "404"}:
+                raise S3ObjectNotFoundError(
+                    f"S3 object not found bucket={bucket} key={key}"
+                ) from e
+            raise
+
+    @staticmethod
+    def _object_fingerprint(response: dict) -> str:
+        etag = response.get("ETag")
+        last_modified = response.get("LastModified")
+        content_length = response.get("ContentLength")
+        if not etag or last_modified is None or content_length is None:
+            raise ValueError("S3 object response is missing fingerprint metadata")
+        return hash_text(
+            f"{etag.strip(chr(34))}|{last_modified.isoformat()}|{content_length}"
+        )
 
     @staticmethod
     def _extract_key(resume_file_url: str) -> str:

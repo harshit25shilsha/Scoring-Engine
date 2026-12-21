@@ -27,26 +27,37 @@ class JobSyncService:
     async def _reconcile_posting_statuses(
         self, mysql_repo: MySQLJobRepo, pg_repo: PGJobRepo
     ) -> int:
-        statuses = await mysql_repo.get_all_posting_statuses()
-        seen_job_ids = set()
-        for row in statuses:
-            job_id = row.get("job_id")
-            if (
-                job_id is None
-                or "job_status" not in row
-                or "jobs_posted_status" not in row
-            ):
-                raise ValueError("Incomplete job posting-status snapshot")
-            if job_id in seen_job_ids:
-                raise ValueError(f"Duplicate job_id in posting-status snapshot: {job_id}")
-            seen_job_ids.add(job_id)
+        after_job_id = None
+        snapshot_count = 0
+        updated_job_ids = set()
+        while True:
+            statuses = await mysql_repo.get_posting_statuses_page(
+                after_job_id, SYNC_PAGE_SIZE
+            )
+            if not statuses:
+                break
 
-        updated_job_ids = await pg_repo.update_posting_statuses(statuses)
-        for job_id in updated_job_ids:
+            for row in statuses:
+                job_id = row.get("job_id")
+                if (
+                    job_id is None
+                    or "job_status" not in row
+                    or "jobs_posted_status" not in row
+                ):
+                    raise ValueError("Incomplete job posting-status snapshot")
+            page_job_id = int(statuses[-1]["job_id"])
+            if after_job_id is not None and page_job_id <= after_job_id:
+                raise ValueError("Job status snapshot cursor did not advance")
+
+            snapshot_count += len(statuses)
+            updated_job_ids.update(await pg_repo.update_posting_statuses(statuses))
+            after_job_id = page_job_id
+
+        for job_id in sorted(updated_job_ids):
             await invalidate_ranked_candidates_cache(job_id)
 
         logger.info(
-            f"[job status sync] snapshot={len(statuses)} changed={len(updated_job_ids)}"
+            f"[job status sync] snapshot={snapshot_count} changed={len(updated_job_ids)}"
         )
         return len(updated_job_ids)
 
@@ -67,9 +78,13 @@ class JobSyncService:
             missing_ids = sorted(set(job_ids) - source_ids)
             if missing_ids:
                 missing_count += len(missing_ids)
+                changed_job_ids = await pg_repo.mark_source_missing(missing_ids)
+                for job_id in changed_job_ids:
+                    await invalidate_ranked_candidates_cache(job_id)
                 logger.warning(
                     f"[job source reconciliation] source rows missing "
-                    f"from MySQL count={len(missing_ids)} ids={missing_ids}"
+                    f"from MySQL count={len(missing_ids)} ids={missing_ids}; "
+                    "locally soft-deactivated"
                 )
 
             scanned_count += len(job_ids)
@@ -77,9 +92,39 @@ class JobSyncService:
 
         logger.info(
             f"[job source reconciliation] scanned={scanned_count} "
-            f"missing={missing_count}; no PostgreSQL records were changed"
+            f"missing={missing_count}"
         )
         return scanned_count, missing_count
+
+    async def _repair_missing_local_rows(
+        self, mysql_repo: MySQLJobRepo, pg_repo: PGJobRepo
+    ) -> int:
+        after_job_id = None
+        repaired = 0
+        batch_size = settings.SOURCE_ID_RECONCILIATION_BATCH_SIZE
+
+        while True:
+            source_ids = await mysql_repo.get_active_ids_page(after_job_id, batch_size)
+            if not source_ids:
+                break
+            local_ids = await pg_repo.get_existing_ids(source_ids)
+            previously_missing = await pg_repo.get_source_missing_ids(source_ids)
+            repair_ids = [
+                job_id for job_id in source_ids
+                if job_id not in local_ids or job_id in previously_missing
+            ]
+            if repair_ids:
+                rows = await mysql_repo.get_by_ids(repair_ids)
+                repaired += await pg_repo.upsert_many(rows)
+            after_job_id = source_ids[-1]
+
+        if repaired:
+            logger.warning(
+                f"[job source reconciliation] imported {repaired} active POSTED "
+                "source row(s) that were missing locally"
+            )
+        return repaired
+    
 
     async def run_initial_migration(self) -> int:
         
@@ -207,6 +252,7 @@ class JobSyncService:
                 settings.SOURCE_ID_RECONCILIATION_INTERVAL_HOURS,
             ):
                 await self._reconcile_missing_source_ids(mysql_repo, pg_repo)
+                await self._repair_missing_local_rows(mysql_repo, pg_repo)
                 await sync_repo.update_last_sync_time(
                     SOURCE_ID_RECONCILIATION_ENTITY_NAME,
                     datetime.now(timezone.utc),

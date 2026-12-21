@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Sequence
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -189,6 +189,117 @@ class CandidateRepository:
         query = query.limit(limit)
         result = await self.db.execute(query)
         return [int(candidate_id) for candidate_id in result.scalars().all()]
+
+    async def get_existing_ids(self, candidate_ids: Sequence[int]) -> set[int]:
+        if not candidate_ids:
+            return set()
+        result = await self.db.execute(
+            select(CandidateRaw.candidate_id).where(
+                CandidateRaw.candidate_id.in_(candidate_ids)
+            )
+        )
+        return {int(candidate_id) for candidate_id in result.scalars().all()}
+
+    async def get_resume_source_page(
+        self, after_candidate_id: int | None, limit: int
+    ) -> list[tuple[int, str, str | None, str | None, str]]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        query = (
+            select(
+                CandidateRaw.candidate_id,
+                CandidateRaw.resume_file_url,
+                CandidateRaw.resume_file_name,
+                ResumeProcessed.resume_source_fingerprint,
+                ResumeProcessed.parse_status,
+            )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
+            .where(
+                CandidateRaw.resume_processed.is_(True),
+                CandidateRaw.active_status.is_(True),
+                CandidateRaw.resume_file_url.is_not(None),
+            )
+            .order_by(CandidateRaw.candidate_id)
+        )
+        if after_candidate_id is not None:
+            query = query.where(CandidateRaw.candidate_id > after_candidate_id)
+        result = await self.db.execute(query.limit(limit))
+        return [
+            (
+                int(row.candidate_id),
+                row.resume_file_url,
+                row.resume_file_name,
+                row.resume_source_fingerprint,
+                row.parse_status,
+            )
+            for row in result.all()
+        ]
+
+    async def mark_resume_source_changed(
+        self, candidate_ids: Sequence[int]
+    ) -> list[int]:
+        if not candidate_ids:
+            return []
+        try:
+            await self.db.execute(
+                update(CandidateRaw)
+                .where(
+                    CandidateRaw.candidate_id.in_(candidate_ids),
+                    CandidateRaw.resume_processed.is_(True),
+                )
+                .values(resume_processed=False)
+            )
+            affected_job_ids = await invalidate_candidate_scores(
+                self.db, candidate_ids
+            )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception("[candidate sync] failed to flag changed S3 resumes")
+            raise
+        return affected_job_ids
+
+    async def get_source_missing_ids(self, candidate_ids: Sequence[int]) -> set[int]:
+        if not candidate_ids:
+            return set()
+        result = await self.db.execute(
+            select(CandidateRaw.candidate_id).where(
+                CandidateRaw.candidate_id.in_(candidate_ids),
+                CandidateRaw.sync_status == "SOURCE_MISSING",
+            )
+        )
+        return {int(candidate_id) for candidate_id in result.scalars().all()}
+
+    async def mark_source_missing(self, candidate_ids: Sequence[int]) -> list[int]:
+        if not candidate_ids:
+            return []
+
+        result = await self.db.execute(
+            select(CandidateJobScore.job_id)
+            .where(CandidateJobScore.candidate_id.in_(candidate_ids))
+            .distinct()
+        )
+        affected_job_ids = sorted(set(result.scalars().all()))
+        try:
+            await self.db.execute(
+                text("""
+                    UPDATE candidate_raw
+                    SET active_status = false,
+                        sync_status = 'SOURCE_MISSING'
+                    WHERE candidate_id IN :candidate_ids
+                      AND sync_status != 'SOURCE_MISSING'
+                """).bindparams(bindparam("candidate_ids", expanding=True)),
+                {"candidate_ids": list(candidate_ids)},
+            )
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            logger.exception("[candidate sync] failed to soft-deactivate missing source rows")
+            raise
+        return affected_job_ids
 
     async def update_active_statuses(self, statuses: Sequence[dict]) -> list[int]:
         if not statuses:

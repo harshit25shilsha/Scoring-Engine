@@ -36,6 +36,8 @@ _STAGE_INTERVALS = {
     "scoring": settings.AUTO_SCORING_INTERVAL_MINUTES,
 }
 _STAGE_RETRY_DELAY_SECONDS = 60
+_STAGE_FAILURE_COUNT_TTL_SECONDS = 86400
+
 
 
 async def _get_stage_completion(stage: str, now: float) -> float:
@@ -52,19 +54,28 @@ async def _get_stage_completion(stage: str, now: float) -> float:
         raise RuntimeError(f"Invalid scheduler timestamp for stage '{stage}'") from exc
 
 
+def _retry_delay_seconds(stage: str, failures: int) -> float:
+    """Exponential backoff from the base delay, capped at the stage's normal interval."""
+    cap = max(_STAGE_RETRY_DELAY_SECONDS, _STAGE_INTERVALS[stage] * 60)
+    exponent = min(max(failures - 1, 0), 10)
+    return min(_STAGE_RETRY_DELAY_SECONDS * 2**exponent, cap)
+
+
 async def _mark_stage_completed(stage: str) -> None:
     await redis_client.set(
         f"workflow:last_completed:{stage}",
         str(await _redis_time()),
     )
     await redis_client.delete(f"workflow:retry_after:{stage}")
+    await redis_client.delete(f"workflow:failures:{stage}")
 
 
 async def _mark_stage_failed(stage: str) -> None:
-    retry_at = await _redis_time() + _STAGE_RETRY_DELAY_SECONDS
+    failures_key = f"workflow:failures:{stage}"
+    failures = int(await redis_client.incr(failures_key))
+    await redis_client.expire(failures_key, _STAGE_FAILURE_COUNT_TTL_SECONDS)
+    retry_at = await _redis_time() + _retry_delay_seconds(stage, failures)
     await redis_client.set(f"workflow:retry_after:{stage}", str(retry_at))
-
-
 async def _redis_time() -> float:
     seconds, microseconds = await redis_client.time()
     return seconds + microseconds / 1_000_000

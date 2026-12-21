@@ -72,6 +72,10 @@ MYSQL_PASSWORD=replace_me
 GROQ_API_KEY=replace_me
 GROQ_MODEL=replace_with_supported_model
 GROQ_BATCH_DELAY_SECONDS=1
+GROQ_MAX_REQUESTS_PER_MINUTE=0
+SYNC_FRESHNESS_TARGET_MINUTES=10
+RESUME_S3_RECONCILIATION_INTERVAL_HOURS=24
+S3_HEAD_CHECK_CONCURRENCY=20
 
 EMBEDDING_MODEL_NAME=replace_with_sentence_transformers_model
 EMBEDDINGS_DIMENSIONS=384
@@ -186,11 +190,11 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 
 - Redis rate limiting intentionally allows requests if its rate-limit check errors; this keeps authentication available but means the limit is not enforced during that outage. Redis locks and cache/token behavior have separate failure handling; details are in [architecture.md](./architecture.md).
 - Resume files are downloaded and parsed by the workflow worker. Only PDF and DOCX are accepted.
-- Groq calls are external and can be rate-limited; batch flows insert `GROQ_BATCH_DELAY_SECONDS` pauses.
+- Groq calls share a Redis-backed rolling-window request limiter when `GROQ_MAX_REQUESTS_PER_MINUTE` is positive. Set it below the published limit for the configured model; `0` disables the limiter. Batch flows also insert `GROQ_BATCH_DELAY_SECONDS` pauses.
 - Manual sync, resume/job processing, and scoring POSTs return `202 Accepted` with a `run_id`; poll `GET /workflow-runs/{run_id}` for the result. Send a stable, unique `Idempotency-Key` when retrying a submission.
 - Workflow runs are persisted in PostgreSQL. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim runs with expiring leases and retry transient failures. Redis locks are scoped to synchronization, individual resume/job processing, or individual scoring jobs so independent work can proceed concurrently.
 - For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development. The standalone worker exposes Prometheus metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT`; keep the default loopback binding unless the endpoint is secured for your deployment.
-- `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process; start at `3` and tune from load and Groq rate-limit measurements. Metrics use bounded labels and include workflow outcomes/durations, queue depth, sync freshness/changed rows, scoring jobs, rule-score writes, and cache invalidations. Establish SLO thresholds from production baselines.
+- `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process; start at `3` and tune from load and Groq rate-limit measurements. The initial sync-freshness target is 10 minutes against the default 5-minute sync cadence; tune `SYNC_FRESHNESS_TARGET_MINUTES` to the production objective. Metrics include workflow outcomes/durations/queue wait, queue depth, sync freshness/changed rows/target, ranking-query duration, score invalidations, scoring jobs, rule-score writes, and cache invalidations.
 - Automatic sync/processing/scoring is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`; keep it enabled on one designated instance only.
 - Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `alembic upgrade head` before deploying this queue change.
 - A manual `override_score` preserves calculated `overall_score` and becomes `effective_score` for ranking and minimum-score filtering once finalization has completed.

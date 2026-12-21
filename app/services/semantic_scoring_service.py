@@ -44,6 +44,46 @@ class SemanticScoringService:
         """Run matcher.compare in a thread to avoid blocking the event loop."""
         return await asyncio.to_thread(self.matcher.compare, candidate_structured, job_structured) or {}
 
+    async def _inputs_unchanged(
+        self,
+        job_id: int,
+        candidate_id: int,
+        job_version: tuple,
+        candidate_version: tuple,
+    ) -> bool:
+        job_result = await self.db.execute(
+            select(
+                JobRaw.last_synced_at,
+                JobProcessed.processed_at,
+                JobProcessed.jd_hash,
+            )
+            .join(JobProcessed, JobProcessed.job_id == JobRaw.job_id)
+            .where(JobRaw.job_id == job_id)
+            .with_for_update(read=True)
+        )
+        current_job = job_result.one_or_none()
+        if current_job is None or tuple(current_job) != job_version:
+            return False
+
+        candidate_result = await self.db.execute(
+            select(
+                CandidateRaw.last_synced_at,
+                ResumeProcessed.processed_at,
+                ResumeProcessed.resume_hash,
+            )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
+            .where(CandidateRaw.candidate_id == candidate_id)
+            .with_for_update(read=True)
+        )
+        current_candidate = candidate_result.one_or_none()
+        return (
+            current_candidate is not None
+            and tuple(current_candidate) == candidate_version
+        )
+
     async def generate_semantic_scores_for_job(self, job_id: int) -> dict:
         job_raw = await self.db.get(JobRaw, job_id)
         if job_raw is None:
@@ -62,6 +102,11 @@ class SemanticScoringService:
         ):
             return {"job_id": job_id, "status": "job_not_ready"}
 
+        job_version = (
+            job_raw.last_synced_at,
+            job_processed.processed_at,
+            job_processed.jd_hash,
+        )
         job_structured = json.loads(job_processed.structured_json)
         result = await self.db.execute(
             select(CandidateJobScore)
@@ -110,6 +155,26 @@ class SemanticScoringService:
                 score.embedding_similarity,
             )
             for score in pending_scores
+        }
+        candidate_ids_for_versions = sorted(
+            {score.candidate_id for score in pending_scores}
+        )
+        candidate_versions_result = await self.db.execute(
+            select(
+                CandidateRaw.candidate_id,
+                CandidateRaw.last_synced_at,
+                ResumeProcessed.processed_at,
+                ResumeProcessed.resume_hash,
+            )
+            .join(
+                ResumeProcessed,
+                ResumeProcessed.candidate_id == CandidateRaw.candidate_id,
+            )
+            .where(CandidateRaw.candidate_id.in_(candidate_ids_for_versions))
+        )
+        candidate_versions = {
+            row.candidate_id: tuple(row[1:])
+            for row in candidate_versions_result.all()
         }
 
         logger.info(
@@ -234,6 +299,19 @@ class SemanticScoringService:
                         semantic_result.get("skill_claims"),
                     )
 
+                    if not await self._inputs_unchanged(
+                        job_id,
+                        claimed.candidate_id,
+                        job_version,
+                        candidate_versions.get(claimed.candidate_id, ()),
+                    ):
+                        await self.db.rollback()
+                        logger.warning(
+                            f"[semantic-score] dropping stale result for "
+                            f"candidate={claimed.candidate_id} job={job_id}"
+                        )
+                        continue
+
                     claimed.semantic_score = float(semantic_result.get("semantic_score", 0))
                     claimed.strengths = json.dumps(strengths)
                     claimed.weaknesses = json.dumps(weaknesses)
@@ -311,9 +389,22 @@ class SemanticScoringService:
                     *candidate_resume_ready_conditions(),
                     *candidate_eligibility_conditions(),
                 )
+                .with_for_update(of=CandidateJobScore, skip_locked=True)
             )
             fallback_rows = fallback_result.scalars().all()
             for score_row in fallback_rows:
+                candidate_id = score_row.candidate_id
+                if not await self._inputs_unchanged(
+                    job_id,
+                    candidate_id,
+                    job_version,
+                    candidate_versions.get(candidate_id, ()),
+                ):
+                    logger.warning(
+                        f"[semantic-score] dropping stale fallback for "
+                        f"candidate={candidate_id} job={job_id}"
+                    )
+                    continue
                 _, rule_score, embedding_similarity = score_inputs[score_row.id]
                 score_row.semantic_score = blend_fallback_score(
                     embedding_similarity,

@@ -5,6 +5,7 @@ from groq import BadRequestError, Groq, RateLimitError
 
 from app.config import settings
 from app.config.logging import logger
+from app.core.groq_rate_limit import wait_for_groq_slot
 from app.core.token_budget import track_token_usage
 
 GROQ_MODEL = settings.GROQ_MODEL
@@ -28,6 +29,7 @@ class GroqClient:
             {"role": "user", "content": user_content},
         ]
         try:
+            wait_for_groq_slot()
             return self.client.chat.completions.create(
                 model=GROQ_MODEL,
                 messages=messages,
@@ -41,6 +43,7 @@ class GroqClient:
                 "[groq] JSON-mode validation failed; retrying once without "
                 "response_format"
             )
+            wait_for_groq_slot()
             return self.client.chat.completions.create(
                 model=GROQ_MODEL,
                 messages=messages,

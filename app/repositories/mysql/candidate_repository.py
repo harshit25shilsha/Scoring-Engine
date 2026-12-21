@@ -76,6 +76,24 @@ class CandidateRepository:
         result = await self.db.execute(query)
         return [dict(row._mapping) for row in result]
 
+    async def get_active_statuses_page(
+        self, after_candidate_id: int | None, limit: int
+    ) -> Sequence[dict]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        query = text("""
+            SELECT candidate_id, active_status, is_rejected,
+                   available_for_work, profile_completeness
+            FROM candidate
+            WHERE candidate_id > :after_id
+            ORDER BY candidate_id
+            LIMIT :limit
+        """)
+        result = await self.db.execute(
+            query, {"after_id": after_candidate_id or 0, "limit": limit}
+        )
+        return [dict(row._mapping) for row in result]
+
     async def get_existing_ids(self, candidate_ids: Sequence[int]) -> set[int]:
         if not candidate_ids:
             return set()
@@ -88,3 +106,33 @@ class CandidateRepository:
             query, {"candidate_ids": list(candidate_ids)}
         )
         return {int(row[0]) for row in result.all()}
+
+    async def get_active_ids_page(
+        self, after_candidate_id: int | None, limit: int
+    ) -> list[int]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        query = text("""
+            SELECT candidate_id
+            FROM candidate
+            WHERE active_status = 1 AND candidate_id > :after_id
+            ORDER BY candidate_id
+            LIMIT :limit
+        """)
+        result = await self.db.execute(
+            query, {"after_id": after_candidate_id or 0, "limit": limit}
+        )
+        return [int(row[0]) for row in result.all()]
+
+    async def get_by_ids(self, candidate_ids: Sequence[int]) -> Sequence[dict]:
+        if not candidate_ids:
+            return []
+        query = text(f"""
+            SELECT {", ".join(CANDIDATE_COLUMNS)}
+            FROM candidate
+            WHERE candidate_id IN :candidate_ids
+        """).bindparams(bindparam("candidate_ids", expanding=True))
+        result = await self.db.execute(
+            query, {"candidate_ids": list(candidate_ids)}
+        )
+        return [dict(row._mapping) for row in result]

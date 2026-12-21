@@ -188,7 +188,9 @@ async def test_candidate_status_snapshot_runs_on_reconciliation_cadence(monkeypa
             calls.append("incremental_content")
             return []
 
-        async def get_all_active_statuses(self):
+        async def get_active_statuses_page(self, after_id, limit):
+            if after_id is not None:
+                return []
             calls.append("status_snapshot")
             return [{
                 "candidate_id": 11,
@@ -197,6 +199,9 @@ async def test_candidate_status_snapshot_runs_on_reconciliation_cadence(monkeypa
                 "available_for_work": True,
                 "profile_completeness": "COMPLETE",
             }]
+            
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
     class FakePostgresRepository:
         def __init__(self, db):
@@ -217,6 +222,9 @@ async def test_candidate_status_snapshot_runs_on_reconciliation_cadence(monkeypa
             calls.append("status_update")
             return [1001]
 
+        async def get_resume_source_page(self, after_id, limit):
+            return []
+
     class FakeSyncRepository:
         def __init__(self, db):
             pass
@@ -228,6 +236,8 @@ async def test_candidate_status_snapshot_runs_on_reconciliation_cadence(monkeypa
                 return datetime.now(timezone.utc)
             if entity_name == candidate_sync.STATUS_ENTITY_NAME:
                 return self.status_sync_times.get(entity_name)
+            if entity_name == candidate_sync.RESUME_S3_RECONCILIATION_ENTITY_NAME:
+                return datetime.now(timezone.utc)
             return datetime(2026, 1, 1)
 
         async def update_last_sync_time(self, entity_name, sync_time):
@@ -295,7 +305,12 @@ async def test_candidate_sync_pages_equal_timestamps_and_advances_cursor_safely(
             if page_index == 1 and fail_second_page:
                 raise RuntimeError("source page failed")
             return pages[page_index] if page_index < len(pages) else []
+        
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
+        async def get_active_statuses_page(self, after_id, limit):
+            return []
     class FakePostgresRepository:
         def __init__(self, db):
             pass
@@ -303,6 +318,9 @@ async def test_candidate_sync_pages_equal_timestamps_and_advances_cursor_safely(
         async def upsert_many(self, candidates):
             upserted_rows.append(len(candidates))
             return len(candidates)
+
+        async def get_resume_source_page(self, after_id, limit):
+            return []
 
     class FakeSyncRepository:
         def __init__(self, db):
@@ -312,6 +330,8 @@ async def test_candidate_sync_pages_equal_timestamps_and_advances_cursor_safely(
             if entity_name == candidate_sync.SOURCE_ID_RECONCILIATION_ENTITY_NAME:
                 return datetime.now(timezone.utc)
             if entity_name == candidate_sync.STATUS_ENTITY_NAME:
+                return datetime.now(timezone.utc)
+            if entity_name == candidate_sync.RESUME_S3_RECONCILIATION_ENTITY_NAME:
                 return datetime.now(timezone.utc)
             return datetime(2026, 1, 1)
 
@@ -358,9 +378,15 @@ async def test_candidate_source_id_reconciliation_reports_missing_ids_only(monke
             assert limit == 2
             return self.pages[after_candidate_id]
 
+        async def mark_source_missing(self, candidate_ids):
+            return []
+
     class FakeMySQLRepository:
         async def get_existing_ids(self, candidate_ids):
             return {candidate_id for candidate_id in candidate_ids if candidate_id != 2}
+        
+        async def get_active_ids_page(self, after_id, limit):
+            return []
 
     warnings = []
     monkeypatch.setattr(
@@ -406,6 +432,9 @@ async def test_candidate_incremental_sync_runs_source_reconciliation_when_due(
             calls.append(tuple(candidate_ids))
             return set(candidate_ids)
 
+        async def get_active_ids_page(self, after_id, limit):
+            return []
+
     class FakePostgresRepository:
         def __init__(self, db):
             pass
@@ -413,6 +442,12 @@ async def test_candidate_incremental_sync_runs_source_reconciliation_when_due(
         async def get_candidate_id_page(self, after_candidate_id, limit):
             if after_candidate_id is None:
                 return [7]
+            return []
+
+        async def get_resume_source_page(self, after_id, limit):
+            return []
+
+        async def mark_source_missing(self, candidate_ids):
             return []
 
     class FakeSyncRepository:
@@ -631,14 +666,16 @@ async def test_failed_or_incomplete_candidate_snapshot_does_not_update_target():
     service = CandidateSyncService()
 
     failing_mysql_repo = SimpleNamespace(
-        get_all_active_statuses=AsyncMock(side_effect=RuntimeError("source unavailable"))
+        get_active_statuses_page=AsyncMock(
+            side_effect=RuntimeError("source unavailable")
+        )
     )
     with pytest.raises(RuntimeError, match="source unavailable"):
         await service._reconcile_active_statuses(failing_mysql_repo, pg_repo)
     pg_repo.update_active_statuses.assert_not_awaited()
 
     incomplete_mysql_repo = SimpleNamespace(
-        get_all_active_statuses=AsyncMock(return_value=[{"candidate_id": 10}])
+        get_active_statuses_page=AsyncMock(return_value=[{"candidate_id": 10}])
     )
     with pytest.raises(ValueError, match="Incomplete"):
         await service._reconcile_active_statuses(incomplete_mysql_repo, pg_repo)

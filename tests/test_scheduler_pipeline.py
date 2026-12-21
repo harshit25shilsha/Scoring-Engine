@@ -324,3 +324,33 @@ async def test_idle_scheduler_tick_does_not_enqueue(monkeypatch):
     await scheduler.run_scheduled_pipeline()
 
     enqueue.assert_not_awaited()
+
+
+def test_retry_delay_backs_off_and_is_capped_at_stage_interval():
+    assert [scheduler._retry_delay_seconds("sync", n) for n in (1, 2, 3, 4, 9)] == [
+        60, 120, 240, 300, 300
+    ]
+    assert scheduler._retry_delay_seconds("scoring", 20) == 900
+
+
+@pytest.mark.asyncio
+async def test_failure_backoff_grows_and_resets_on_success(monkeypatch):
+    class BackoffRedis(FakeStageRedis):
+        async def incr(self, key):
+            self.values[key] = str(int(self.values.get(key, 0)) + 1)
+            return int(self.values[key])
+
+        async def expire(self, key, seconds):
+            return True
+
+    redis = BackoffRedis({})
+    monkeypatch.setattr(scheduler, "redis_client", redis)
+
+    await scheduler._mark_stage_failed("processing")
+    assert redis.values["workflow:retry_after:processing"] == "1060.0"
+    await scheduler._mark_stage_failed("processing")
+    assert redis.values["workflow:retry_after:processing"] == "1120.0"
+
+    await scheduler._mark_stage_completed("processing")
+    assert "workflow:failures:processing" not in redis.values
+    assert "workflow:retry_after:processing" not in redis.values

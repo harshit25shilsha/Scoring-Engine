@@ -15,11 +15,17 @@ RESUME_EXTRACTION_SYSTEM_PROMPT = """You are a precise resume information extrac
   "education": [],
   "work_experience": [],
   "certifications": [],
-  "summary": null
+  "summary": null,
+  "projects":[],
+  "headline_role_family": null
 }
 
-Use exactly these keys. full_name and current_designation are strings or null; total_experience_years is a number or null; total_experience_is_lower_bound is a boolean; education, work_experience, and certifications are arrays; summary is a string or null. Each education item has degree, institution, and year keys. Each work_experience item has company, designation, start_date, end_date, and duration keys. Do not include skills in this response; skills are extracted separately from the complete resume.
+Use exactly these keys. full_name and current_designation are strings or null; total_experience_years is a number or null; total_experience_is_lower_bound is a boolean; education, work_experience, certifications, and projects are arrays; summary and headline_role_family are strings or null. Each education item has degree, institution, and year keys. Each work_experience item has company, designation, start_date, end_date, duration, responsibilities (array of short strings), technologies (array), employment_type, seniority, and role_family keys. Each projects item has name, description, responsibilities (array of short strings), technologies (array), and role_family keys. Do not include a top-level skills list; skills are extracted separately from the complete resume.
 
+A role family is exactly one of: software_frontend, software_backend, software_fullstack, mobile, qa_testing, data_analytics, devops_cloud, design, hr, talent_acquisition, business_analysis, finance_accounting, sales_business_development, marketing, operations_admin, project_product_management, customer_support, other. Classifying a role family is the one permitted judgement:
+- For a work_experience or projects item, classify by the work actually described, not by the job title alone or by a list of skills.
+- headline_role_family is how the candidate presents themselves in the headline or professional summary; use null if neither exists.
+- employment_type is exactly one of: full_time, part_time, contract, freelance, internship, other; use null if the resume does not say. seniority is exactly one of: intern, junior, mid, senior, lead, manager, executive, judged from the job title; use null if unclear.
 Extraction rules:
 - Use only facts explicitly present in the resume. Never guess, infer, or invent missing values.
 - Preserve the most specific wording supported by the text. Use null for missing scalar values and [] for missing lists.

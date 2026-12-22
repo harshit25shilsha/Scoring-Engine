@@ -26,5 +26,6 @@ tests/*
 !tests/fixtures/
 tests/fixtures/*
 !tests/fixtures/scoring_pairs.json
+!tests/test_role_relevance.py
 DEPLOYMENT_SUMMARY.md
 .coverage

@@ -71,6 +71,13 @@ class ResumeProcessingService:
         ) == 0:
             return {"candidate_id": candidate_id, "status": "claim_lost"}
 
+        if not cleaned.strip():
+            return await self.record_processing_failure(
+                candidate_id,
+                claim_owner,
+                "No text could be extracted from the resume; the file may be image-only or empty.",
+            )
+
         existing = await self.db.get(ResumeProcessed, candidate_id)
         if (
             existing
@@ -235,7 +242,7 @@ class ResumeProcessingService:
     async def record_processing_failure(
         self,
         candidate_id: int,
-        claim_owner: str,
+        claim_owner: str | None,
         error: Exception | str,
     ) -> dict:
         return await self._record_processing_error(
@@ -250,22 +257,23 @@ class ResumeProcessingService:
     async def _record_processing_error(
         self,
         candidate_id: int,
-        claim_owner: str,
+        claim_owner: str | None,
         error: Exception | str,
         *,
         parse_status: str,
         candidate_processed: bool,
         status: str,
     ) -> dict:
-        if await refresh_resume_claims(
-            self.db,
-            [candidate_id],
-            claim_owner,
-        ) == 0:
-            logger.warning(
-                f"[resume] candidate={candidate_id} processing claim was lost"
-            )
-            return {"candidate_id": candidate_id, "status": "claim_lost"}
+        if claim_owner is not None:
+            if await refresh_resume_claims(
+                self.db,
+                [candidate_id],
+                claim_owner,
+            ) == 0:
+                logger.warning(
+                    f"[resume] candidate={candidate_id} processing claim was lost"
+                )
+                return {"candidate_id": candidate_id, "status": "claim_lost"}
 
         error_message = str(error)
         await self._store_result(

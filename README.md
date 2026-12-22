@@ -53,7 +53,9 @@ WORKFLOW_WORKER_ENABLED=true
 # Enable on one designated scheduler instance only; leave false on other replicas.
 WORKFLOW_SCHEDULER_ENABLED=true
 WORKFLOW_WORKER_CONCURRENCY=3
-MAX_CONCURRENT_SCORING_JOBS=3
+MAX_CONCURRENT_SCORING_JOBS=1
+RULE_SCORE_PAGE_SIZE=100
+PROFILE_ROLE_CACHE_SIZE=4096
 WORKER_METRICS_HOST=127.0.0.1
 WORKER_METRICS_PORT=8001
 
@@ -84,6 +86,17 @@ SKILLS_WEIGHT=0.4
 EXPERIENCE_WEIGHT=0.2
 EDUCATION_WEIGHT=0.1
 LOCATION_WEIGHT=0.3
+
+# Role/profile relevance and mismatch controls
+ROLE_WORK_WEIGHT=0.4
+ROLE_TITLE_WEIGHT=0.4
+ROLE_RESPONSIBILITY_WEIGHT=0.2
+ROLE_REVIEW_THRESHOLD=75
+ROLE_OVERALL_CAP_FLOOR=55
+ROLE_OVERALL_CAP_BONUS=30
+PROFILE_FAMILY_MIN_SIMILARITY=0.45
+CATEGORY_WEIGHTS={}
+
 RULE_SCORE_WEIGHT=0.5
 SEMANTIC_SCORE_WEIGHT=0.5
 SEMANTIC_REVIEW_TOP_N_PER_JOB=20
@@ -105,7 +118,7 @@ AWS_BUCKET_NAME=replace_me
 AWS_REGION=ap-south-1
 ```
 
-The numeric values above are examples, not project-prescribed production values. Select weights and limits for the deployment. The rule and semantic weights are multiplied directly into the overall score; configure them to sum to 1 if the intended result is a 0–100 weighted average. `SYNC_INTERVAL_MINUTES` defaults to `5`, `MYSQL_TIMEZONE` to `Asia/Kolkata`, `DEBUG` to `false`, and `EMBEDDINGS_DIMENSIONS` to `384`. AWS settings and `GROQ_API_KEY` have empty-string defaults but are needed by their respective runtime flows. `EMBEDDING_MODEL_NAME` also defaults to an empty string and must be set to a valid model name.
+The numeric values above are examples, not project-prescribed production values. Select weights and limits for the deployment. Rule scoring uses category-specific weights for skills, experience, education, location, role relevance, project relevance, profile alignment, stability, and progression; `CATEGORY_WEIGHTS` can override a family or group. The rule and semantic weights are multiplied directly into the overall score; configure them to sum to 1 if the intended result is a 0–100 weighted average. Finalization applies a role/profile mismatch cap after that blend. `SYNC_INTERVAL_MINUTES` defaults to `5`, `MYSQL_TIMEZONE` to `Asia/Kolkata`, `DEBUG` to `false`, and `EMBEDDINGS_DIMENSIONS` to `384`. AWS settings and `GROQ_API_KEY` have empty-string defaults but are needed by their respective runtime flows. `EMBEDDING_MODEL_NAME` also defaults to an empty string and must be set to a valid model name.
 
 Run database migrations against PostgreSQL and create the first key-admin key:
 
@@ -122,7 +135,107 @@ Start the API:
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+### Create read and read-write API keys
+
+After the API is running, use the raw `key_admin` secret printed by
+`create_initial_keys` to create two application keys through
+`POST /admin/api-keys`:
+
+1. A `read` key for ranked/read endpoints.
+2. A `read_write` key for manual sync, processing, and scoring endpoints.
+
+The create response returns each raw key once. Store those raw values in a
+secrets manager; they cannot be retrieved again. Use the raw key value in the
+`X-API-Key` header:
+
+```http
+X-API-Key: <raw-read-key>
+X-API-Key: <raw-read-write-key>
+```
+
+Do not use the numeric key ID from `GET /admin/api-keys` as the header value.
+The key ID is only a management identifier for revoke/delete operations.
+
+For manual scoring, use the `read_write` key:
+
+```http
+POST /jobs/{job_id}/rescore
+X-API-Key: <raw-read-write-key>
+```
+
+Poll the returned `status_url` with the same `read_write` key, then read the
+ranking with the `read` key:
+
+```http
+GET /jobs/{job_id}/candidates
+X-API-Key: <raw-read-key>
+```
+
+For the local single-terminal setup, keep `WORKFLOW_WORKER_ENABLED=true`; the queue workers run in the API process. For long-running scoring, run without `--reload`: a reload shuts down in-process workers, requeues active work, and the restarted worker retries it.
+
 `/health` and `/ready` are public. Other routes, including `/metrics`, require the `X-API-Key` header and a key with a suitable scope. See [auth.md](./auth.md) for the exact route groups and an important current scope-composition limitation.
+
+## Production deployment checklist
+
+Use separate API and worker services for staging/production:
+
+1. Deploy the same application version and `.env` to API and worker hosts.
+2. Set `WORKFLOW_WORKER_ENABLED=false` on all API instances.
+3. Set `WORKFLOW_SCHEDULER_ENABLED=false` on all API instances during initial deployment/bootstrap.
+4. Set `WORKFLOW_SCHEDULER_ENABLED=true` on exactly one designated API instance after bootstrap.
+5. Set `MAX_CONCURRENT_SCORING_JOBS=1`, `RULE_SCORE_PAGE_SIZE=100`, and `PROFILE_ROLE_CACHE_SIZE=4096` initially.
+6. Run migrations before starting the new application:
+
+   ```powershell
+   alembic upgrade head
+   ```
+
+7. Start the API service without `--reload`.
+8. Start one or more standalone worker services with the same database and Redis configuration:
+
+   ```powershell
+   python -m app.workers.workflow_queue_worker
+   ```
+
+9. Verify `GET /ready`, the worker metrics endpoint, and the queue health before enabling the scheduler.
+10. For a fresh database only, complete the bootstrap sequence below. Do not rerun initial sync on ordinary deploys.
+11. After bootstrap, enable the scheduler on the designated instance and restart only that instance.
+12. Monitor `workflow_runs`, `workflow_execution_logs`, rule-score page logs, worker lease renewals, and failed/partial stages.
+
+The worker process is the durable execution service. API restarts should not cancel queued or running worker work. If the API and worker are on separate hosts, both must use the same PostgreSQL database, Redis database, and `.env` values.
+
+## Fresh database bootstrap (staging/production)
+
+After provisioning a fresh PostgreSQL database and starting the API plus at least one queue worker, an operator must initialize it in this order. This is a one-time bootstrap for a fresh database, not a step for every deployment or server restart:
+
+1. Keep `WORKFLOW_SCHEDULER_ENABLED=false` during bootstrap so periodic work does not race the initial load.
+2. Queue the initial import of candidates and jobs with `POST /sync/initial/all`. Poll its returned `status_url` until it succeeds.
+3. Queue pending resume processing with `POST /process-resume/batch-parallel`. Poll it to completion.
+4. Queue pending job-description processing with `POST /process-job/batch`. Poll it to completion.
+5. Enable `WORKFLOW_SCHEDULER_ENABLED=true` on one designated instance and restart it to begin the regular schedule.
+
+Example PowerShell commands (replace the base URL and key for the deployment):
+
+```powershell
+$baseUrl = "http://127.0.0.1:8080"
+$headers = @{ "X-API-Key" = "<read_write API key>" }
+
+$syncRun = Invoke-RestMethod -Method Post -Uri "$baseUrl/sync/initial/all" -Headers $headers
+$syncRun
+# Poll this URL until status is "succeeded" before continuing.
+Invoke-RestMethod -Method Get -Uri "$baseUrl$($syncRun.status_url)" -Headers $headers
+
+$resumeRun = Invoke-RestMethod -Method Post -Uri "$baseUrl/process-resume/batch-parallel" -Headers $headers
+$resumeRun
+# Poll this URL until it reaches a terminal status before continuing.
+Invoke-RestMethod -Method Get -Uri "$baseUrl$($resumeRun.status_url)" -Headers $headers
+
+$jobRun = Invoke-RestMethod -Method Post -Uri "$baseUrl/process-job/batch" -Headers $headers
+$jobRun
+Invoke-RestMethod -Method Get -Uri "$baseUrl$($jobRun.status_url)" -Headers $headers
+```
+
+Do not rerun `POST /sync/initial/all` for an ordinary restart or deployment. Use incremental sync or the scheduler after bootstrap. These endpoints require a `read_write` API key.
 
 ## API route groups
 
@@ -190,11 +303,13 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 
 - Redis rate limiting intentionally allows requests if its rate-limit check errors; this keeps authentication available but means the limit is not enforced during that outage. Redis locks and cache/token behavior have separate failure handling; details are in [architecture.md](./architecture.md).
 - Resume files are downloaded and parsed by the workflow worker. Only PDF and DOCX are accepted.
+- Empty extracted resume text is recorded as a processing failure instead of being sent to Groq or embedded; scanned/image-only PDFs need OCR support.
 - Groq calls share a Redis-backed rolling-window request limiter when `GROQ_MAX_REQUESTS_PER_MINUTE` is positive. Set it below the published limit for the configured model; `0` disables the limiter. Batch flows also insert `GROQ_BATCH_DELAY_SECONDS` pauses.
 - Manual sync, resume/job processing, and scoring POSTs return `202 Accepted` with a `run_id`; poll `GET /workflow-runs/{run_id}` for the result. Send a stable, unique `Idempotency-Key` when retrying a submission.
 - Workflow runs are persisted in PostgreSQL. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim runs with expiring leases and retry transient failures. Redis locks are scoped to synchronization, individual resume/job processing, or individual scoring jobs so independent work can proceed concurrently.
+- The scheduler polls once per minute; each stage interval is measured from that stage's last successful completion, not from processing completion. Processing handles the resume backlog before job descriptions, while scoring is an independent stage. The dispatcher tolerates ticks delayed by up to 60 seconds and coalesces missed ticks.
 - For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development. The standalone worker exposes Prometheus metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT`; keep the default loopback binding unless the endpoint is secured for your deployment.
-- `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process; start at `3` and tune from load and Groq rate-limit measurements. The initial sync-freshness target is 10 minutes against the default 5-minute sync cadence; tune `SYNC_FRESHNESS_TARGET_MINUTES` to the production objective. Metrics include workflow outcomes/durations/queue wait, queue depth, sync freshness/changed rows/target, ranking-query duration, score invalidations, scoring jobs, rule-score writes, and cache invalidations.
+- `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process. Keep the default `1` because the sentence-transformers model uses a process-wide encode lock; raising it adds lock contention and database transaction hold time without parallel embedding work. `RULE_SCORE_PAGE_SIZE` controls rule-score checkpointing; `100` is the default and keeps database writes bounded. `PROFILE_ROLE_CACHE_SIZE` bounds the in-process designation/overview classification cache.
 - Automatic sync/processing/scoring is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`; keep it enabled on one designated instance only.
 - Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `alembic upgrade head` before deploying this queue change.
 - A manual `override_score` preserves calculated `overall_score` and becomes `effective_score` for ranking and minimum-score filtering once finalization has completed.

@@ -16,6 +16,7 @@ from app.services.candidate_eligibility import (
 )
 from app.core.cache import get_cached_ranked_candidates, set_cached_ranked_candidates, invalidate_ranked_candidates_cache
 from app.observability.metrics import record_ranking_query
+from app.scoring.role_relevance import role_overall_cap, role_recommendation
 
 class FinalScoringService:
     def __init__(self, db: AsyncSession):
@@ -83,7 +84,18 @@ class FinalScoringService:
                 score_row.rule_score * settings.RULE_SCORE_WEIGHT
                 + score_row.semantic_score * settings.SEMANTIC_SCORE_WEIGHT
             )
+            overall = min(
+                overall,
+                role_overall_cap(getattr(score_row, "evidence", None)),
+            )
             score_row.overall_score = round(overall, 2)
+
+            note = role_recommendation(
+                getattr(score_row, "evidence", None), score_row.overall_score
+            )
+            if note:
+                score_row.recommendation = note
+
             if score_row.override_score is not None:
                 score_row.score_source = "manual_override"
             score_row.generated_at = datetime.now(timezone.utc)

@@ -287,6 +287,13 @@ class SemanticScoringService:
                     "semantic_matches": skill_facts.get("semantic_matches", {}),
                     "search_evidence": skill_facts.get("search_evidence", {}),
                 }
+                candidate_structured["profile"] = score_evidence.get("profile")
+                candidate_structured["role_relevance"] = score_evidence.get("role")
+                candidate_structured["project_experience"] = score_evidence.get("project")
+                candidate_structured["profile_alignment"] = score_evidence.get(
+                    "profile_alignment"
+                )
+                candidate_structured["employment_history"] = score_evidence.get("employment")
 
                 try:
                     semantic_result = await self._compare(candidate_structured, job_structured)

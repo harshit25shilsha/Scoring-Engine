@@ -51,6 +51,46 @@ Sync, resume/job processing, and scoring `POST` endpoints return **202 Accepted*
 
 These routes are mounted at `/admin` and require `key_admin`.
 
+### Bootstrap sequence
+
+After migrations are applied, generate the first `key_admin` key once:
+
+```powershell
+python -m scripts.create_initial_keys
+```
+
+The script prints the raw `key_admin` secret once. Start the API, then use that
+secret to create:
+
+- a `read` key for read endpoints;
+- a `read_write` key for sync, processing, scoring, and other backend
+  workflows.
+
+The create response includes the raw key once. Store it as a secret. Use the
+raw key value in `X-API-Key` for later requests. The numeric `id` returned by
+`GET /admin/api-keys` is a management identifier used by revoke/delete; it is
+not the header credential.
+
+Example create requests:
+
+```http
+POST /admin/api-keys
+X-API-Key: <raw-key-admin>
+
+{"name":"ranking-reader","scope":"read","rate_limit_per_minute":60}
+```
+
+```http
+POST /admin/api-keys
+X-API-Key: <raw-key-admin>
+
+{"name":"backend-worker","scope":"read_write","rate_limit_per_minute":120}
+```
+
+Use the raw `read_write` key for `POST /jobs/{job_id}/rescore`, poll the
+returned `status_url` with the same key, and use the raw `read` key for
+`GET /jobs/{job_id}/candidates`.
+
 ### `POST /admin/api-keys` — Create API Key
 
 **Purpose:** Create a persisted API credential for a frontend or backend client.
@@ -236,7 +276,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 **Precondition:** `jobs_posted_status` must equal `POSTED`.
 
-**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, saves `overall_score`, then invalidates cached rankings for the job. It refreshes posting status before commit and rolls back if the job is no longer posted.
+**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, then applies the role/profile mismatch cap to the calculated overall score. The cap uses the lower available relevance score from extracted work-history role evidence and designation/overview profile alignment. A relevance score of `0` is capped at the configured `ROLE_OVERALL_CAP_FLOOR` (55 by default). Low relevance also produces a role-fit recommendation through `ROLE_REVIEW_THRESHOLD`. It saves the capped `overall_score`, then invalidates cached rankings for the job. It refreshes posting status before commit and rolls back if the job is no longer posted.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `job_id`, `status=completed`, and the `finalized` row count. Rows missing either input score are not finalized.
 

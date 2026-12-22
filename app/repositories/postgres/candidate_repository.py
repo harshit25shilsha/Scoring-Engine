@@ -1,20 +1,20 @@
 from datetime import datetime, timezone
 from typing import Sequence
 
-from sqlalchemy import select, text, update
+from sqlalchemy import bindparam, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import invalidate_ranked_candidates_cache
 from app.config.logging import logger
-from app.database.models import CandidateJobScore, CandidateRaw
+from app.database.models import CandidateJobScore, CandidateRaw, ResumeProcessed
 from app.repositories.postgres.score_invalidation import invalidate_candidate_scores
 from app.utils.coercion import to_bool, to_int
 
 CANDIDATE_STATUS_SYNC_BATCH_SIZE = 500
 CANDIDATE_SYNC_BATCH_SIZE = 500
 CANDIDATE_PROCESSING_INPUTS = ("resume_file_name", "resume_file_url")
-CANDIDATE_SCORING_INPUTS = ("city", "state", "country")
+CANDIDATE_SCORING_INPUTS = ("city", "state", "country", "current_designation", "overview")
 CANDIDATE_ELIGIBILITY_INPUTS = (
     "active_status",
     "is_rejected",

@@ -65,14 +65,29 @@ class GroqClient:
                 raw = response.choices[0].message.content
 
                 if not isinstance(raw, str):
-                    raise ValueError("Groq returned an empty JSON response")
+                    last_error = ValueError("Groq returned an empty JSON response")
+                    logger.warning(
+                        f"[groq] empty JSON response on attempt "
+                        f"{attempt}/{max_retries}"
+                    )
+                    continue
                 try:
                     result = json.loads(raw)
                 except json.JSONDecodeError as e:
-                    logger.error(f"[groq] invalid JSON returned: {e}")
-                    raise ValueError("Groq did not return valid JSON") from e
+                    last_error = e
+                    logger.warning(
+                        f"[groq] invalid JSON returned on attempt "
+                        f"{attempt}/{max_retries}: {e}; "
+                        f"response_length={len(raw)}"
+                    )
+                    continue
                 if not isinstance(result, dict):
-                    raise ValueError("Groq JSON response must be an object")
+                    last_error = ValueError("Groq JSON response must be an object")
+                    logger.warning(
+                        f"[groq] JSON response was not an object on attempt "
+                        f"{attempt}/{max_retries}"
+                    )
+                    continue
                 return result
 
             except RateLimitError as e:
@@ -84,5 +99,13 @@ class GroqClient:
                 )
                 time.sleep(wait_seconds)
 
-        logger.error(f"[groq] exhausted {max_retries} retries due to rate limiting")
-        raise last_error
+        if isinstance(last_error, RateLimitError):
+            logger.error(
+                f"[groq] exhausted {max_retries} retries due to rate limiting"
+            )
+            raise last_error
+
+        logger.error(
+            f"[groq] exhausted {max_retries} retries due to invalid JSON"
+        )
+        raise ValueError("Groq did not return valid JSON") from last_error

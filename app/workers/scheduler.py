@@ -39,9 +39,12 @@ _STAGE_RETRY_DELAY_SECONDS = 60
 _STAGE_FAILURE_COUNT_TTL_SECONDS = 86400
 
 
+def _stage_state_key(stage: str, state: str) -> str:
+    return f"workflow:{settings.POSTGRES_DB}:{state}:{stage}"
+
 
 async def _get_stage_completion(stage: str, now: float) -> float:
-    key = f"workflow:last_completed:{stage}"
+    key = _stage_state_key(stage, "last_completed")
     value = await redis_client.get(key)
     if value is None:
         await redis_client.set(key, str(now), nx=True)
@@ -63,19 +66,19 @@ def _retry_delay_seconds(stage: str, failures: int) -> float:
 
 async def _mark_stage_completed(stage: str) -> None:
     await redis_client.set(
-        f"workflow:last_completed:{stage}",
+        _stage_state_key(stage, "last_completed"),
         str(await _redis_time()),
     )
-    await redis_client.delete(f"workflow:retry_after:{stage}")
-    await redis_client.delete(f"workflow:failures:{stage}")
+    await redis_client.delete(_stage_state_key(stage, "retry_after"))
+    await redis_client.delete(_stage_state_key(stage, "failures"))
 
 
 async def _mark_stage_failed(stage: str) -> None:
-    failures_key = f"workflow:failures:{stage}"
+    failures_key = _stage_state_key(stage, "failures")
     failures = int(await redis_client.incr(failures_key))
     await redis_client.expire(failures_key, _STAGE_FAILURE_COUNT_TTL_SECONDS)
     retry_at = await _redis_time() + _retry_delay_seconds(stage, failures)
-    await redis_client.set(f"workflow:retry_after:{stage}", str(retry_at))
+    await redis_client.set(_stage_state_key(stage, "retry_after"), str(retry_at))
 async def _redis_time() -> float:
     seconds, microseconds = await redis_client.time()
     return seconds + microseconds / 1_000_000
@@ -90,7 +93,7 @@ async def _has_due_stages() -> bool:
 
 
 async def _stage_is_due(stage: str, now: float) -> bool:
-    retry_after = await redis_client.get(f"workflow:retry_after:{stage}")
+    retry_after = await redis_client.get(_stage_state_key(stage, "retry_after"))
     if retry_after is not None:
         try:
             return now >= float(retry_after)
@@ -103,12 +106,12 @@ async def _stage_is_due(stage: str, now: float) -> bool:
     return now - completed_at >= _STAGE_INTERVALS[stage] * 60
 
 
-async def _has_active_scheduled_sync() -> bool:
+async def _has_active_scheduled_stage(stage: str) -> bool:
     async with PostgresSessionLocal() as db:
         result = await db.execute(
             select(WorkflowRun.id)
             .where(
-                WorkflowRun.workflow_type == _STAGE_WORKFLOW_TYPES["sync"],
+                WorkflowRun.workflow_type == _STAGE_WORKFLOW_TYPES[stage],
                 WorkflowRun.trigger_source == "scheduler",
                 WorkflowRun.status.in_(("queued", "running")),
             )
@@ -317,27 +320,31 @@ async def _run_pipeline_tick() -> dict[str, Any]:
     stages: dict[str, dict[str, Any]] = {}
     sync_blocks_downstream = False
     if due["sync"]:
-        try:
-            run = await enqueue_workflow_run(
-                _STAGE_WORKFLOW_TYPES["sync"],
-                {},
-                trigger_source="scheduler",
-            )
-            sync_blocks_downstream = run.status in ("queued", "running")
-            stages["sync"] = {
-                "status": run.status,
-                "run_id": str(run.id),
-            }
-            logger.info(f"[scheduler] sync stage queued | run_id={run.id}")
-        except Exception as exc:
+        if await _has_active_scheduled_stage("sync"):
             sync_blocks_downstream = True
-            stages["sync"] = {
-                "status": "enqueue_failed",
-                "error": str(exc)[:4000],
-            }
-            logger.exception("[scheduler] failed to enqueue sync stage")
+            stages["sync"] = {"status": "already_running"}
+        else:
+            try:
+                run = await enqueue_workflow_run(
+                    _STAGE_WORKFLOW_TYPES["sync"],
+                    {},
+                    trigger_source="scheduler",
+                )
+                sync_blocks_downstream = run.status in ("queued", "running")
+                stages["sync"] = {
+                    "status": run.status,
+                    "run_id": str(run.id),
+                }
+                logger.info(f"[scheduler] sync stage queued | run_id={run.id}")
+            except Exception as exc:
+                sync_blocks_downstream = True
+                stages["sync"] = {
+                    "status": "enqueue_failed",
+                    "error": str(exc)[:4000],
+                }
+                logger.exception("[scheduler] failed to enqueue sync stage")
     else:
-        sync_blocks_downstream = await _has_active_scheduled_sync()
+        sync_blocks_downstream = await _has_active_scheduled_stage("sync")
         if sync_blocks_downstream:
             stages["sync"] = {"status": "already_running"}
 
@@ -346,6 +353,9 @@ async def _run_pipeline_tick() -> dict[str, Any]:
             continue
         if sync_blocks_downstream:
             stages[stage] = {"status": "waiting_for_sync"}
+            continue
+        if await _has_active_scheduled_stage(stage):
+            stages[stage] = {"status": "already_running"}
             continue
         try:
             run = await enqueue_workflow_run(
@@ -400,6 +410,7 @@ def start_scheduler():
         replace_existing=True,
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=60,
     )
 
     scheduler.start()

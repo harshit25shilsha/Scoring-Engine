@@ -149,6 +149,52 @@ async def test_rule_scoring_flush_counts_persisted_scores_without_error(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_rule_scoring_uses_configured_page_size(monkeypatch):
+    job = SimpleNamespace(jd_processed=True, last_synced_at=None)
+    processed_job = SimpleNamespace(
+        parse_status="STRUCTURED",
+        structured_json="{}",
+        embedding=None,
+        processed_at=None,
+        jd_hash=None,
+    )
+    resume = SimpleNamespace(candidate_id=1, processed_at=None, resume_hash=None)
+    candidate = SimpleNamespace(candidate_id=1, last_synced_at=None)
+    resume_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [resume])
+    )
+    candidate_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [candidate])
+    )
+    empty_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [])
+    )
+    db = SimpleNamespace(
+        get=AsyncMock(side_effect=[job, processed_job]),
+        execute=AsyncMock(
+            side_effect=[resume_result, candidate_result, empty_result]
+        ),
+    )
+    service = RuleScoringService(db)
+    service._fetch_bulk_similarities = AsyncMock(return_value={})
+    service._score_pair = AsyncMock(return_value={"candidate_id": 1, "job_id": 101})
+    service._persist_score_batch = AsyncMock(return_value=1)
+    monkeypatch.setattr(
+        rule_scoring_service, "is_job_posted", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        rule_scoring_service, "invalidate_ranked_candidates_cache", AsyncMock()
+    )
+    monkeypatch.setattr(rule_scoring_service.settings, "RULE_SCORE_PAGE_SIZE", 1)
+
+    result = await service.score_job_against_all_candidates(101)
+
+    assert result["status"] == "completed"
+    assert db.execute.await_count == 3
+    service._persist_score_batch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_rule_persistence_does_not_reset_completed_score(monkeypatch):
     existing = SimpleNamespace(candidate_id=1, rule_score=90.0)
     result = SimpleNamespace(

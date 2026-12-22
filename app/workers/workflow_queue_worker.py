@@ -40,6 +40,11 @@ _LEASE_SECONDS = 90
 _LEASE_RENEW_INTERVAL_SECONDS = 20
 _LOCK_BUSY_RETRY_SECONDS = 5
 _MAX_ATTEMPTS = 5
+_SCHEDULED_STAGE_WORKFLOWS = {
+    "scheduled_sync",
+    "scheduled_processing",
+    "scheduled_scoring",
+}
 
 
 @dataclass(frozen=True)
@@ -132,6 +137,7 @@ async def _claim_next_run() -> ClaimedWorkflowRun | None:
         lease_token = uuid4()
         run.status = "running"
         run.started_at = run.started_at or now
+        run.error = None
         run.lease_token = lease_token
         run.lease_expires_at = now + timedelta(seconds=_LEASE_SECONDS)
         await db.commit()
@@ -186,6 +192,11 @@ async def _renew_lease(run_id: UUID, lease_token: UUID) -> None:
 async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
     async def execute() -> Any:
         await _mark_attempt_started(claim.run_id, claim.lease_token)
+        if claim.workflow_type in _SCHEDULED_STAGE_WORKFLOWS:
+            return await execute_workflow(
+                claim.workflow_type,
+                claim.payload,
+            )
         if claim.workflow_type in {
             "generate_rule_score",
             "generate_semantic_score",
@@ -199,11 +210,16 @@ async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
                 )
         return await execute_workflow(claim.workflow_type, claim.payload)
 
-    operation_task = asyncio.create_task(
-        run_with_execution_lock(
+    operation = (
+        execute()
+        if claim.workflow_type in _SCHEDULED_STAGE_WORKFLOWS
+        else run_with_execution_lock(
             execute,
             lock_name=_execution_lock_name(claim.workflow_type, claim.payload),
-        ),
+        )
+    )
+    operation_task = asyncio.create_task(
+        operation,
         name=f"workflow-run-{claim.run_id}",
     )
     heartbeat_task = asyncio.create_task(
@@ -323,6 +339,10 @@ async def _fail_or_retry(
 async def _process_run(claim: ClaimedWorkflowRun) -> None:
     started_at = time.perf_counter()
     outcome = "error"
+    logger.info(
+        f"[workflow-queue] claimed run={claim.run_id} "
+        f"type={claim.workflow_type}"
+    )
     try:
         result = await _run_with_lease(claim)
         await _complete_run(claim.run_id, claim.lease_token, result)
@@ -338,8 +358,11 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
             f"[workflow-queue] {outcome} run={claim.run_id} "
             f"type={claim.workflow_type}"
         )
-    except ExecutionLockBusy:
+    except ExecutionLockBusy as exc:
         outcome = "busy"
+        logger.warning(
+            f"[workflow-queue] run={claim.run_id} waiting for execution lock: {exc}"
+        )
         await _requeue_run(
             claim.run_id,
             claim.lease_token,
@@ -375,6 +398,10 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
             claim.lease_token,
             delay_seconds=0,
             error="Worker stopped before the workflow completed.",
+        )
+        logger.warning(
+            f"[workflow-queue] requeued run={claim.run_id} "
+            "after worker shutdown"
         )
         raise
     except Exception as exc:

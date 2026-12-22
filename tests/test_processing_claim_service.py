@@ -379,6 +379,42 @@ async def test_same_hash_parsed_only_resume_is_retried_not_marked_unchanged():
 
 
 @pytest.mark.asyncio
+async def test_empty_resume_text_is_recorded_as_failure_without_model_calls(monkeypatch):
+    service = ResumeProcessingService.__new__(ResumeProcessingService)
+    service.db = SimpleNamespace(get=AsyncMock(return_value=None))
+    service.extractor = SimpleNamespace(extract=MagicMock())
+    service.embedder = SimpleNamespace(generate=MagicMock())
+    service._store_result = AsyncMock()
+    service._mark_candidate_processed = AsyncMock()
+    monkeypatch.setattr(
+        resume_processing_service,
+        "refresh_resume_claims",
+        AsyncMock(return_value=1),
+    )
+
+    outcome = await service.structure_and_store(
+        282,
+        raw_text="",
+        cleaned="",
+        content_hash="empty-resume",
+        claim_owner="worker-token",
+    )
+
+    assert outcome["status"] == "failed"
+    service.extractor.extract.assert_not_called()
+    service.embedder.generate.assert_not_called()
+    assert service._store_result.await_args.kwargs["parse_status"] == "FAILED"
+    assert "No text could be extracted" in (
+        service._store_result.await_args.kwargs["parse_error"]
+    )
+    service._mark_candidate_processed.assert_awaited_once_with(
+        282,
+        False,
+        claim_owner="worker-token",
+    )
+
+
+@pytest.mark.asyncio
 async def test_same_hash_parsed_only_job_is_retried_and_stays_pending(monkeypatch):
     job = SimpleNamespace(
         job_id=83,

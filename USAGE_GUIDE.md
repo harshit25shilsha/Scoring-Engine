@@ -77,13 +77,36 @@ python -m app.workers.workflow_queue_worker
 
 The worker claims persisted jobs and recovers expired leases. Automatic scheduling is disabled by default; set `WORKFLOW_SCHEDULER_ENABLED=true` on one designated API instance to submit due runs to the same queue.
 
+Production worker tuning:
+
+- Keep `MAX_CONCURRENT_SCORING_JOBS=1` for the default sentence-transformers model. The model uses a process-wide encode lock, so higher values add contention and hold database transactions without parallel embedding work.
+- Keep `RULE_SCORE_PAGE_SIZE=100` initially. Rule scoring persists each page and logs the candidate range, persisted count, and skipped count.
+- Keep `PROFILE_ROLE_CACHE_SIZE=4096` initially. It caches designation/overview classification within one worker process; restart clears the cache.
+- Run at least two worker loops (`WORKFLOW_WORKER_CONCURRENCY=2`) when processing and scoring should overlap.
+- Run API instances with `WORKFLOW_WORKER_ENABLED=false` and `WORKFLOW_SCHEDULER_ENABLED=false`, except the one designated scheduler instance that has `WORKFLOW_SCHEDULER_ENABLED=true`.
+- Use the same `.env`, PostgreSQL database, Redis database, and application version for API and worker processes.
+
+For local development, the default in-process worker supports running the API, scheduler, and queue worker together with `uvicorn app.main:app --reload`. A code reload interrupts active work, which is requeued for retry by the restarted worker; avoid editing watched files during long-running scoring if you want to avoid restarting that attempt.
+
 ## Create API keys for use
 
-Use the bootstrap key to create a backend key. Replace the sample name/rate as needed:
+Use the bootstrap key to create separate `read` and `read_write` keys. Replace
+the sample names/rates as needed:
 
 ```powershell
 $adminKey = "<raw key printed by create_initial_keys>"
-$createdKey = Invoke-RestMethod `
+$createdReadKey = Invoke-RestMethod `
+  -Method Post `
+  -Uri "${baseUrl}/admin/api-keys" `
+  -Headers @{ "X-API-Key" = $adminKey } `
+  -ContentType "application/json" `
+  -Body (@{
+    name = "local-reader"
+    scope = "read"
+    rate_limit_per_minute = 60
+  } | ConvertTo-Json)
+
+$createdBackendKey = Invoke-RestMethod `
   -Method Post `
   -Uri "${baseUrl}/admin/api-keys" `
   -Headers @{ "X-API-Key" = $adminKey } `
@@ -94,11 +117,20 @@ $createdKey = Invoke-RestMethod `
     rate_limit_per_minute = 120
   } | ConvertTo-Json)
 
-$apiKey = $createdKey.key
-$headers = @{ "X-API-Key" = $apiKey }
+$readKey = $createdReadKey.key
+$readWriteKey = $createdBackendKey.key
+$headers = @{ "X-API-Key" = $readWriteKey }
 ```
 
-`$apiKey` is a plaintext secret returned once. Store it securely. Use a separate `read` key for a read-only client. A `write`-only key can be created, but the currently mounted backend routes require `read_write`, so use `read_write` for sync, processing, embeddings, and scoring.
+`$readKey` and `$readWriteKey` are plaintext secrets returned once. Store them
+securely. Use `$readKey` for read-only clients and `$readWriteKey` for sync,
+processing, embeddings, and scoring. A `write`-only key can be created, but the
+currently mounted backend routes require `read_write`.
+
+The create response does not include a database key ID. `GET /admin/api-keys`
+returns key metadata including `id`, but that numeric ID is for management
+operations such as revoke/delete. Authenticate API calls with the raw key
+value in `X-API-Key`, not with the key ID.
 
 The management endpoints (`/admin/api-keys...`) require the `key_admin` scope. Most operational routes use `read_write`; read routes accept `read` or `read_write`. The full rescore endpoint requires `read_write`; manual score overrides require `key_admin`. See [auth.md](./auth.md).
 
@@ -106,7 +138,11 @@ The management endpoints (`/admin/api-keys...`) require the `key_admin` scope. M
 
 For a first deployment, temporarily set `WORKFLOW_SCHEDULER_ENABLED=false` and keep `WORKFLOW_WORKER_ENABLED=true`. Restart Uvicorn after changing `.env`. This prevents a due scheduled pipeline from starting while the initial database load is in progress. The scheduler uses Redis timestamps that survive application restarts, so when it is enabled it can enqueue a pipeline immediately if a stage is overdue.
 
-Run PostgreSQL migrations, start Uvicorn, create a `read_write` key using the `key_admin` key, and then run the following steps from Git Bash. `key_admin` itself cannot call `/sync/...`; those routes require `read_write`.
+Run PostgreSQL migrations, start Uvicorn, and create separate `read` and
+`read_write` keys using the `key_admin` key. Then run the following steps from
+Git Bash. `key_admin` itself cannot call `/sync/...`; those routes require
+`read_write`. The raw key values are used in `X-API-Key`; numeric key IDs from
+`GET /admin/api-keys` are management identifiers only.
 
 ```bash
 BASE_URL=http://127.0.0.1:8000
@@ -116,12 +152,19 @@ curl -sS -X POST "$BASE_URL/admin/api-keys" \
   -H "X-API-Key: $KEY_ADMIN" \
   -H "Content-Type: application/json" \
   -d '{"name":"backend-bootstrap","scope":"read_write","rate_limit_per_minute":120}'
+
+curl -sS -X POST "$BASE_URL/admin/api-keys" \
+  -H "X-API-Key: $KEY_ADMIN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"ranking-reader","scope":"read","rate_limit_per_minute":60}'
 ```
 
-Copy the returned `key` securely and use it below as `READ_WRITE_KEY`. Then:
+Copy each returned `key` securely and use it below as `READ_WRITE_KEY` and
+`READ_KEY`. The create response does not expose the key again:
 
 ```bash
 READ_WRITE_KEY='<read_write key returned above>'
+READ_KEY='<read key returned above>'
 
 # Queue the one-time full import.
 curl -sS -X POST "$BASE_URL/sync/initial/all" \
@@ -159,7 +202,7 @@ curl -sS -X POST "$BASE_URL/jobs/$JOB_ID/rescore" \
 # Poll that response's run_id until it is terminal.
 
 curl -sS "$BASE_URL/jobs/$JOB_ID/candidates" \
-  -H "X-API-Key: $READ_WRITE_KEY"
+  -H "X-API-Key: $READ_KEY"
 ```
 
 Initial synchronization upserts rows; it does not process resumes/JDs or calculate scores. Do not run it automatically on every Uvicorn restart. After the first import and processing backfill finish, set `WORKFLOW_SCHEDULER_ENABLED=true` and restart Uvicorn to enable periodic incremental sync, processing, and scoring.
@@ -361,7 +404,9 @@ $finalizeScoreResult = Wait-WorkflowRun $finalizeScoreAccepted
 $finalizeScoreResult
 ```
 
-The rule stage computes skills, experience, education, and location scores, then combines only applicable dimensions using their configured weights (renormalized when a JD omits a section). Skill matching checks normalized names and thresholded embedding similarity against the full resume text; evidence spans and presence facts are saved with the score. Date intervals are merged when deriving experience so overlapping roles are not double-counted, and a stated `N+` is treated as a lower bound. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal. The tunable controls are listed in `.env.example`.
+The rule stage computes skills, experience, education, location, role relevance, project relevance, profile alignment, stability, and progression. It combines only applicable dimensions using the job-category weights (renormalized when the JD omits a section). Skill matching checks normalized names and thresholded embedding similarity against the full resume text; evidence spans and presence facts are saved with the score. Date intervals are merged when deriving experience so overlapping roles are not double-counted, and a stated `N+` is treated as a lower bound.
+
+Role relevance is based on extracted work-history role families, the resume headline, and responsibilities. Project relevance is assessed independently. Candidate profile alignment separately compares the current designation/overview with the job's role family using the local embedding model. A candidate with matching skills but a different professional profile therefore receives a separate, lower profile-relevance signal. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal. The tunable controls are listed in `.env.example`.
 
 The semantic stage ranks active-candidate pairs using their rule score and embedding similarity. Up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` candidates meeting `SEMANTIC_REVIEW_MIN_RULE_SCORE` receive a Groq semantic review. The remaining candidates get a deterministic blend of rule score and embedding similarity instead of an LLM call. Candidate activity is rechecked around scoring so candidates deactivated during an in-flight call are not given new scores. LLM failures can leave a semantic score empty, so that row will not be finalized until semantic scoring succeeds later.
 
@@ -374,6 +419,14 @@ overall_score =
 ```
 
 The two final weights are applied directly and are not normalized by the service; configure them to sum to 1 if you expect a 0–100 weighted average.
+
+Finalization then applies the role/profile mismatch cap. The lower available relevance score from work-history role evidence and designation/overview profile alignment is used. The cap is:
+
+```text
+max(ROLE_OVERALL_CAP_FLOOR, relevance_score + ROLE_OVERALL_CAP_BONUS)
+```
+
+For example, a profile alignment score of `0` is capped at `55` by the default `ROLE_OVERALL_CAP_FLOOR=55` and `ROLE_OVERALL_CAP_BONUS=30`. This cap is applied after the rule/semantic blend. A low relevance score also replaces the recommendation with a role-fit warning through `ROLE_REVIEW_THRESHOLD`; the capped result is stored in `overall_score`.
 
 The semantic review receives the resume text and verified skill-presence facts. The review guard checks skill claims against those facts rather than English-only negation patterns.
 
@@ -452,7 +505,7 @@ The dispatcher checks once per minute and enqueues each due stage as a separate 
 
 Partial processing runs are retried at the next normal processing interval; partial scoring runs retry sooner and only revisit incomplete pairs. Exceptions still use the short scheduler retry delay.
 
-Long-running manual requests and due scheduled work are stored in the PostgreSQL `workflow_runs` queue. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim jobs with expiring leases and retry transient failures. Active scheduled workflows of the same type are coalesced. Resource-scoped Redis locks prevent duplicate syncs or scoring for the same job; PostgreSQL claims prevent duplicate resume/JD processing. Scoring concurrency remains bounded by `MAX_CONCURRENT_SCORING_JOBS`. A busy workflow stays queued instead of causing an HTTP 409. Scheduler stage details remain in `workflow_execution_logs`; queue status and results are in `workflow_runs`.
+Long-running manual requests and due scheduled work are stored in the PostgreSQL `workflow_runs` queue. Up to `WORKFLOW_WORKER_CONCURRENCY` worker loops claim jobs with expiring leases and retry transient failures. Active scheduled workflows of the same type are coalesced. Resource-scoped Redis locks prevent duplicate syncs or scoring for the same job; PostgreSQL claims prevent duplicate resume/JD processing. Scoring concurrency remains bounded by `MAX_CONCURRENT_SCORING_JOBS`. Rule scoring persists in pages bounded by `RULE_SCORE_PAGE_SIZE`, and profile classification reuses the process-local `PROFILE_ROLE_CACHE_SIZE` cache. A busy workflow stays queued instead of causing an HTTP 409. Scheduler stage details remain in `workflow_execution_logs`; queue status and results are in `workflow_runs`.
 
 `GET /ready` checks PostgreSQL, MySQL, and Redis. The API's Prometheus endpoint is `GET /metrics` and requires a `read_write` API key. A standalone worker exposes its metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT/metrics`; leave it bound to loopback unless your deployment protects that endpoint.
 

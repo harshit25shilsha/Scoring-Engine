@@ -60,6 +60,64 @@ Content-Type: application/json
 
 The response contains the raw key once. Store it securely and do not place it in source control or logs. Key listing and retrieval return key metadata only.
 
+### Create `read` and `read_write` keys
+
+The bootstrap `key_admin` key is for key management only. It cannot call sync,
+processing, scoring, or ranked-read endpoints. Create separate application keys
+for those operations:
+
+```http
+POST /admin/api-keys
+X-API-Key: <key-admin-secret>
+Content-Type: application/json
+
+{
+  "name": "ranking-reader",
+  "scope": "read",
+  "rate_limit_per_minute": 60
+}
+```
+
+Create a second key with `"scope": "read_write"` for backend/manual workflows.
+The create response returns the raw key once:
+
+```json
+{
+  "message": "API key created successfully. Store this raw key securely; it will only be shown once.",
+  "key": "<raw-key>",
+  "scope": "read_write",
+  "rate_limit_per_minute": 120
+}
+```
+
+Store the raw `read` and `read_write` values as separate secrets. Use:
+
+- the raw `read` key in `X-API-Key` for read endpoints such as
+  `GET /jobs/{job_id}/candidates`;
+- the raw `read_write` key in `X-API-Key` for manual workflow POSTs such as
+  `POST /jobs/{job_id}/rescore`;
+- the raw `key_admin` key only for `/admin/api-keys` management requests.
+
+The create response does not include a database key ID. `GET /admin/api-keys`
+returns metadata including each key's `id`; that ID is for management operations
+such as revoke/delete. API calls authenticate with the raw key value in the
+`X-API-Key` header, not with the numeric key ID.
+
+The complete manual scoring sequence is:
+
+```http
+POST /jobs/{job_id}/rescore
+X-API-Key: <raw-read-write-key>
+```
+
+Poll the returned `status_url` with the same `read_write` key. Read the final
+ranking with:
+
+```http
+GET /jobs/{job_id}/candidates
+X-API-Key: <raw-read-key>
+```
+
 ## Available scopes and current route gates
 
 Valid persisted scopes are `read`, `write`, `read_write`, and `key_admin`.

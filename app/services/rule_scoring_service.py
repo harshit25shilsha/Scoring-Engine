@@ -45,8 +45,13 @@ from app.services.candidate_eligibility import (
 from app.core.cache import invalidate_ranked_candidates_cache
 from app.observability.metrics import record_rule_score_batch
 
-RULE_SCORE_WRITE_BATCH_SIZE = 500
-RULE_SCORE_PAGE_SIZE = RULE_SCORE_WRITE_BATCH_SIZE
+from app.scoring.role_relevance import (
+    assess_role, assess_projects, assess_profile, relevant_work,
+    skill_usage_factor, family
+    )
+from app.scoring.weights import category_weights
+from app.scoring.employment import assess_employment
+from app.scoring.profile_role import classify_profile_family
 
 class RuleScoringService:
     def __init__(self, db: AsyncSession):
@@ -82,6 +87,7 @@ class RuleScoringService:
             job_processed.jd_hash,
         )
         scored, skipped = 0, 0
+        page_number = 0
         after_candidate_id = None
 
         while True:
@@ -111,13 +117,19 @@ class RuleScoringService:
                 )
             result = await self.db.execute(
                 page_query.order_by(ResumeProcessed.candidate_id).limit(
-                    RULE_SCORE_PAGE_SIZE
+                    settings.RULE_SCORE_PAGE_SIZE
                 )
             )
             resumes = result.scalars().all()
             if not resumes:
                 break
+            page_number += 1
             after_candidate_id = resumes[-1].candidate_id
+            logger.info(
+                f"[rule-score] job={job_id} page={page_number} "
+                f"candidates={len(resumes)} "
+                f"candidate_range={resumes[0].candidate_id}-{after_candidate_id}"
+            )
 
             candidates_result = await self.db.execute(
                 select(CandidateRaw).where(
@@ -176,8 +188,12 @@ class RuleScoringService:
                 )
                 scored += persisted
                 skipped += len(pending_scores) - persisted
+                logger.info(
+                    f"[rule-score] job={job_id} page={page_number} "
+                    f"persisted={persisted} skipped={len(pending_scores) - persisted}"
+                )
 
-            if len(resumes) < RULE_SCORE_PAGE_SIZE:
+            if len(resumes) < settings.RULE_SCORE_PAGE_SIZE:
                 break
 
         logger.info(f"[rule-score] job={job_id} scored={scored} skipped={skipped}")
@@ -241,14 +257,38 @@ class RuleScoringService:
             text_evidence=text_evidence,
         )
 
-        candidate_years = derive_experience_years(
-            candidate_structured.get("work_experience"),
-            candidate_structured.get("total_experience_years"),
-            resume_text,
-            stated_is_lower_bound=bool(
-                candidate_structured.get("total_experience_is_lower_bound")
-            ),
-        )
+        job_family = family(job_structured.get("role_family"))
+        profile_role = None
+        if job_family:
+            profile_role = await classify_profile_family(
+                candidate_raw.current_designation, candidate_raw.overview
+            )
+        role = assess_role(candidate_structured, job_structured, profile_role)
+        project = assess_projects(candidate_structured, job_family)
+        profile_alignment = assess_profile(profile_role, job_family)
+        employment = assess_employment(candidate_structured)
+
+        usage_factor = skill_usage_factor(
+            skills_result["matched"] + skills_result.get("matched_preferred", []),
+            candidate_structured,
+            )
+        skills_result["score"] = round(skills_result["score"] * usage_factor, 2)
+
+        work = candidate_structured.get("work_experience")
+        relevant = relevant_work(work, role["job_family"]) if role else None
+        if relevant is not None and len(relevant) < len(work):
+            # Some roles are unrelated to this job: count only the relevant ones.
+            candidate_years = derive_experience_years(relevant) if relevant else 0.0
+        else:
+            candidate_years = derive_experience_years(
+                work,
+                candidate_structured.get("total_experience_years"),
+                resume_text,
+                stated_is_lower_bound=bool(
+                    candidate_structured.get("total_experience_is_lower_bound")
+                ),
+            )
+
         min_years = job_structured.get("minimum_experience_years")
         max_years = job_structured.get("maximum_experience_years")
         experience_is_lower_bound = bool(
@@ -289,6 +329,16 @@ class RuleScoringService:
         loc_score = location["score"]
 
         evidence = {
+            "role":role,
+            "project": project,
+            "profile_alignment": profile_alignment,
+            "employment": employment,
+            "profile": {
+                "designation": candidate_raw.current_designation,
+                "overview": (candidate_raw.overview or "")[:500],
+                "classification": profile_role,
+            },
+
             "skills": {
                 "matched": skills_result["matched"],
                 "missing": skills_result["missing"],
@@ -299,6 +349,8 @@ class RuleScoringService:
                 "semantic_matches": semantic_matches,
                 "search_evidence": search_evidence,
                 "candidate_skills_considered": candidate_skills,
+                "usage_factor": round(usage_factor, 2),
+
             },
             "experience": {
                 "candidate_years": candidate_years,
@@ -331,26 +383,43 @@ class RuleScoringService:
             },
         }
 
+        weights = category_weights(job_family)
         active_dimensions = []
 
         if (
             job_structured.get("required_skills") or job_structured.get("preferred_skills")
         ) and skills_result["confidence"] != "no_requirement_stated":
-            active_dimensions.append((skills_result["score"], settings.SKILLS_WEIGHT))
+            active_dimensions.append((skills_result["score"], weights["skills"]))
 
         if min_years is not None or max_years is not None:
-            active_dimensions.append((exp_score, settings.EXPERIENCE_WEIGHT))
+            active_dimensions.append((exp_score, weights["experience"]))
 
-        # Education only participates when the JD states a real requirement; otherwise its
-        # weight is dropped and the remaining weights are renormalized below.
         if education_requirements:
-            active_dimensions.append((edu_score, settings.EDUCATION_WEIGHT))
+            active_dimensions.append((edu_score, weights["education"]))
 
         if has_location_requirement(
             job_raw.city, job_raw.state, job_raw.country,
             job_raw.job_location, job_raw.work_type,
         ):
-            active_dimensions.append((loc_score, settings.LOCATION_WEIGHT))
+            active_dimensions.append((loc_score, weights["location"]))
+
+        if role is not None:
+            active_dimensions.append((role["score"], weights["role"]))
+
+        if project is not None:
+            active_dimensions.append((project["score"], weights["project"]))
+
+        if profile_alignment is not None:
+            active_dimensions.append(
+                (profile_alignment["score"], weights["profile"])
+            )
+
+        if employment is not None:
+            active_dimensions.append((employment["stability_score"], weights["stability"]))
+            if employment["progression_score"] is not None:
+                active_dimensions.append(
+                    (employment["progression_score"], weights["progression"])
+                )
 
         rule_score = combine_weighted_scores(active_dimensions)
 

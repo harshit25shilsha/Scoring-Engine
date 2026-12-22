@@ -47,7 +47,7 @@ rejecting the HTTP request.
    - read routes use `read` or `read_write`;
    - backend/system routes use `read_write`.
 3. During FastAPI lifespan startup, the app starts the in-process queue worker when `WORKFLOW_WORKER_ENABLED=true`. It starts APScheduler only when `WORKFLOW_SCHEDULER_ENABLED=true` (false by default).
-4. On lifespan shutdown, the app stops enabled background services; interrupted work is requeued or recovered through its lease.
+4. On lifespan shutdown, the app stops enabled background services; interrupted work is requeued or recovered through its lease. With Uvicorn `--reload`, editing a watched file therefore interrupts in-process work and starts a retry after reload. For a stable single-terminal local run, start Uvicorn without `--reload`.
 5. `GET /health` returns basic app status/name/environment and is not mounted under an API-key dependency.
 
 PostgreSQL and MySQL async engines/session factories are defined in `app/database/postgres.py` and `app/database/mysql.py`. FastAPI database dependencies yield and close a session per request. Scheduled services create PostgreSQL sessions directly with `PostgresSessionLocal`.
@@ -99,6 +99,18 @@ The retention clock starts when code first observes an inactive or non-`POSTED` 
 
 The `all` endpoints invoke the candidate service and then the job service sequentially. There is no cross-database distributed transaction.
 
+## Fresh database bootstrap (staging/production)
+
+The initial sync and processing calls are operator-run API requests after the application is ready; the FastAPI lifespan does not invoke them automatically. For a newly provisioned PostgreSQL database:
+
+1. Start the API and ensure a queue worker is running. Keep `WORKFLOW_SCHEDULER_ENABLED=false` on the designated scheduler instance during bootstrap.
+2. Call `POST /sync/initial/all` once and poll `GET /workflow-runs/{run_id}` until the run succeeds. This imports the initial candidate and job records from MySQL.
+3. Call `POST /process-resume/batch-parallel` and wait for its workflow to reach a terminal status. Resume downloads/extraction run first.
+4. Call `POST /process-job/batch` and wait for its workflow to reach a terminal status. Only pending, active, posted jobs with descriptions are processed.
+5. Enable `WORKFLOW_SCHEDULER_ENABLED=true` on one designated instance and restart it. Normal incremental sync, processing, and scoring then follow their configured intervals.
+
+Do not call `POST /sync/initial/all` on each application restart or deployment; it is for initializing a fresh target database. For an existing database, retain its data and use incremental sync or the scheduled sync stage.
+
 ## Resume processing flow
 
 ### Single candidate
@@ -113,6 +125,8 @@ The `all` endpoints invoke the candidate service and then the job service sequen
 8. The extractor merges LLM skills with the known-skill vocabulary in `skill_parser.py` as a fast path. Work-history entries include start/end dates where present, and explicitly open-ended experience totals are flagged as lower bounds.
 9. If structured output exists, an embedding is generated from cleaned text. Embedding failure is logged and does not discard the structured extraction.
 10. The service writes raw/cleaned text, JSON, embedding (if generated), hash, status, error, and processing time to `resume_processed`. `PARSED_ONLY` and transient `FAILED` records remain pending with a 30-minute per-record retry cooldown. Confirmed missing S3 objects and unsupported formats are marked terminal until the source URL/filename changes or a manual single-candidate retry is submitted.
+
+If extraction produces no non-whitespace text, the service records `FAILED` with an explanatory `parse_error` and does not call the resume LLM extractor or embedding model. The PDF parser extracts embedded text only; it does not OCR scanned/image-only pages. Existing rows incorrectly marked `STRUCTURED` before this guard was added must be marked pending (for example, set `candidate_raw.resume_processed = false`) to be retried.
 
 Stored parse statuses include `STRUCTURED`, `PARSED_ONLY`, `UNSUPPORTED_FORMAT`, `SOURCE_MISSING`, and `FAILED`. `PARSED_ONLY` means text was extracted and saved but Groq structuring did not succeed. A same-hash `PARSED_ONLY` record is retried after its cooldown rather than treated as unchanged.
 
@@ -147,7 +161,7 @@ When both required and preferred skills exist, `PREFERRED_SKILLS_WEIGHT` control
 
 ## Embeddings and backfill
 
-`EmbeddingService` loads one process-wide Sentence-Transformers model on first service initialization. It requests normalized embeddings and returns lists sized by the configured model dimensions. Empty text yields a zero vector.
+`EmbeddingService` loads one process-wide Sentence-Transformers model on first service initialization. It requests normalized embeddings and returns lists sized by the configured model dimensions. At the service level, empty text yields a zero vector; resume processing rejects empty extracted text before calling the embedding service.
 
 Embeddings are generated during successful resume/JD structuring. The backfill endpoints select processed rows with structured JSON and a null embedding, generate vectors in chunks of 32, and commit per chunk:
 
@@ -168,8 +182,14 @@ Scoring is for a job against the set of candidates with structured resumes.
 - **Experience:** total years are derived from dated work periods by merging overlaps; current roles end at the current month, and internships are included. A stated open-ended total is a lower bound. Unknown experience, unverified-history caps, and range penalties are controlled by settings.
 - **Education:** 100 if a normalized candidate degree matches a requirement by substring; `EDUCATION_UNVERIFIABLE_SCORE` is used when the requirement cannot be verified. No education requirement deactivates the dimension.
 - **Location:** normalized candidate profile location is compared with one or more JD locations. Remote, exact-city, region, same-country, unknown, and mismatch scores are settings-driven. Accent folding and `LOCATION_ALIASES` are generic; there are no built-in country-specific city aliases. A missing JD location deactivates the dimension.
+- **Role relevance:** the resume extractor assigns role families to work-history entries, the headline, and projects. `assess_role()` compares those families with the job family, weighting dated work history, headline title, and responsibilities. A role family mismatch is not inferred from skill overlap.
+- **Project relevance:** projects are classified by their stored role family or by their name, description, technologies, and responsibilities. Project relevance is scored independently from work history.
+- **Profile alignment:** the candidate's current designation and overview are classified by local embedding similarity against the configured role-family descriptions. This produces a separate `profile_alignment` score. It is intentionally independent of the resume headline/work-history role assessment.
+- **Employment stability:** short stints, job changes, career gaps, and progression are assessed from dated work history. Stability and progression are separate rule dimensions.
 
-Rule score is the weighted mean of active dimensions. Skills are active when required or preferred skills exist; experience is active when either end of the JD experience range exists; education is active when requirements exist; location is active only when the JD supplies a place or an explicit remote constraint. Active dimensions are renormalized over their configured `SKILLS_WEIGHT`, `EXPERIENCE_WEIGHT`, `EDUCATION_WEIGHT`, and `LOCATION_WEIGHT`. If no dimension is active, `NO_ACTIVE_DIMENSIONS_SCORE` is used.
+Rule score is the weighted mean of active dimensions. Skills are active when required or preferred skills exist; experience is active when either end of the JD experience range exists; education is active when requirements exist; location is active only when the JD supplies a place or an explicit remote constraint. Role, project, profile, stability, and progression dimensions activate only when their evidence is available. Active dimensions are renormalized over the category-specific weights returned by `category_weights()`; the default `CATEGORY_WEIGHTS` override is `{}`. If no dimension is active, `NO_ACTIVE_DIMENSIONS_SCORE` is used.
+
+The job's extracted `role_family` selects its category weight profile. `profile_role.py` caches designation/overview classification in-process, and `PROFILE_ROLE_CACHE_SIZE` bounds that cache. A profile classification failure is non-fatal: the profile dimension is omitted and the rule score continues.
 
 Rule scoring selects only ready candidate-job pairs without a rule score. It inserts missing rows or fills rows whose rule score is null, leaving completed rule and semantic results untouched. Per-pair component scores, evidence, matched/missing skills, and embedding similarity are persisted in batches to `candidate_job_scores`.
 
@@ -191,7 +211,24 @@ overall_score =
   + semantic_score * SEMANTIC_SCORE_WEIGHT
 ```
 
-The code does not normalize these two weights. The endpoint invalidates cached rankings for the job after committing.
+The code does not normalize these two weights. It then applies the role mismatch cap:
+
+```text
+relevance_score =
+    min(role.score, profile_alignment.score)
+    when both scores are available
+
+overall_score =
+    min(
+        weighted overall,
+        max(
+            ROLE_OVERALL_CAP_FLOOR,
+            relevance_score + ROLE_OVERALL_CAP_BONUS
+        )
+    )
+```
+
+When only one of `role` or `profile_alignment` is available, that available score is used. When neither is available, no cap is applied. The current implementation therefore uses the profile designation/overview mismatch even when resume work-history role evidence is absent. A low relevance score produces a replacement recommendation through `ROLE_REVIEW_THRESHOLD`; it does not replace or delete the calculated score. The endpoint invalidates cached rankings for the job after committing.
 
 `GET /jobs/{job_id}/candidates` returns overall-scored rows for eligible candidates, with optional `min_score`, pagination, and sorting by `overall_score`, `rule_score`, `semantic_score`, or `experience_score`. The default `overall_score` sort and `min_score` filter use the effective score: `override_score` when present, otherwise the calculated `overall_score`. Responses keep the calculated `overall_score` and expose `effective_score` separately. Unknown sort fields fall back to effective score. Results include component scores, evidence, skills, recommendation, score source, and override metadata. Matching counts and result pages are queried in PostgreSQL; only the requested page is materialized. Inactive jobs return no current rankings; posting status is refreshed before cache lookup and rechecked before a result is returned.
 
@@ -211,29 +248,31 @@ Redis caches ranking response variants by job, page, page size, minimum score, s
 
 Long-running sync, resume/job processing, and scoring POST endpoints insert a `workflow_runs` row and return HTTP 202 with a `run_id` and `status_url`. `GET /workflow-runs/{run_id}` reports `queued`, `running`, `succeeded`, `partial`, or `failed`, plus the result/error. Partial results are terminal and use `partial`, not `succeeded`. Clients should send a stable `Idempotency-Key` when retrying a submission; reusing a key with a different workflow or payload returns HTTP 409.
 
-Workers claim work with PostgreSQL `FOR UPDATE SKIP LOCKED` and expiring leases. Expired leases are recoverable after a worker crash. Transient errors are retried with bounded exponential backoff; jobs that exhaust attempts are marked failed. `WORKFLOW_WORKER_CONCURRENCY` sets the number of queue loops per process. Redis locks prevent overlapping work on the same resource while allowing independent jobs to run concurrently. Scheduled work is submitted to the same queue and coalesced while a scheduled pipeline is queued or running.
+Workers claim work with PostgreSQL `FOR UPDATE SKIP LOCKED` and expiring leases. Expired leases are recoverable after a worker crash. Transient errors are retried with bounded exponential backoff; jobs that exhaust attempts are marked failed. `WORKFLOW_WORKER_CONCURRENCY` sets the number of queue loops per process. Scheduled stage workflows rely on the PostgreSQL queue lease rather than a stage-wide Redis lock: sync uses its source lock, processing uses per-record claims, and scoring uses per-job locks. This allows a scheduled run to retry even if an old stage-wide lock remains in Redis. Other workflow types retain resource-scoped execution locks.
 
-Accepted workflow POSTs return `202` with a run ID; clients poll `GET /workflow-runs/{run_id}` for the terminal result/error. Each enabled app process starts `WORKFLOW_WORKER_CONCURRENCY` in-process worker loops. For production, the worker can run separately from the API process. Scheduler due-stage timestamps persist in Redis; an overdue stage can be enqueued immediately after restart. For first-time bootstrap, disable the scheduler, complete initial sync and processing, then enable it. This does not cancel workflows that were already queued.
+Accepted workflow POSTs return `202` with a run ID; clients poll `GET /workflow-runs/{run_id}` for the terminal result/error. Each enabled app process starts `WORKFLOW_WORKER_CONCURRENCY` in-process worker loops. For local single-terminal use, leave `WORKFLOW_WORKER_ENABLED=true` and run Uvicorn without `--reload` during long jobs. A reload cancels active in-process attempts and requeues them; the restarted worker claims them again. On a new claim, the worker clears the previous attempt's error and logs the run ID. `started_at` remains the first attempt's timestamp; use `attempt_count` and the claim log to distinguish retries. For production, the worker can run separately from the API process. Scheduler due-stage timestamps persist in Redis and are namespaced by `POSTGRES_DB`; an overdue stage can be enqueued immediately after restart. For first-time bootstrap, disable the scheduler, complete initial sync and processing, then enable it. This does not cancel workflows that were already queued.
 
 For local development, the queue worker starts with the FastAPI lifespan, while automatic scheduling is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`. In production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate service. Enable the scheduler on one designated instance only. Apply `alembic upgrade head` before deploying this behavior. If a client receives 202, the work is durably accepted; if PostgreSQL is unavailable before enqueue, the request fails and the client should retry with the same idempotency key.
 
 ## Scheduled jobs
 
-When `WORKFLOW_SCHEDULER_ENABLED=true`, APScheduler checks due stages every minute:
+When `WORKFLOW_SCHEDULER_ENABLED=true`, APScheduler checks due stages every minute. The dispatcher uses a 60-second misfire grace period, allows only one dispatcher instance, and coalesces missed ticks. A short event-loop or host scheduling delay therefore does not discard a dispatcher check; delays longer than the grace period can still miss a tick.
 
 | Stage | Interval setting | Work |
 |---|---|---|
 | Incremental sync | `SYNC_INTERVAL_MINUTES` (default 5) | Candidate sync followed by job sync and due inactive/non-posted-JD cleanup. |
-| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Enqueue resume and posted-JD processing independently of scoring. |
+| Auto processing | `AUTO_PROCESSING_INTERVAL_MINUTES` | Process pending resumes first, then posted job descriptions; independent of scoring. |
 | Auto scoring | `AUTO_SCORING_INTERVAL_MINUTES` | Enqueue scoring for ready candidate-job pairs without waiting for processing to finish. |
 
-Intervals are measured from each stage's last successful completion and stored in Redis. Losing/resetting the Redis cadence keys resets this state. The dispatcher checks once per minute and enqueues each due stage as its own durable workflow. When a scheduled sync is due or still queued/running, processing and scoring wait until it completes; afterward, due processing and scoring are enqueued independently and can run concurrently. The worker pool must have at least two available workers for simultaneous processing and scoring. Active scheduled workflows are coalesced by workflow type, processing uses PostgreSQL record claims, sync uses the `source_sync` Redis lock, and scoring uses per-job Redis locks and the configured scoring semaphore.
+Intervals are measured from each stage's last successful completion and stored in Redis under keys scoped to `POSTGRES_DB`. Losing/resetting the Redis cadence keys resets this state. The dispatcher enqueues each due stage as its own durable workflow. When a scheduled sync is due or still queued/running, processing and scoring wait until it completes; afterward, due processing and scoring are enqueued independently and can run concurrently. The worker pool must have at least two available workers for simultaneous processing and scoring. Active scheduled workflows are coalesced by workflow type. Processing awaits the full resume batch before starting job-description processing; scoring does not wait for processing and runs only when its own interval is due. Scoring work is bounded by `MAX_JOBS_PER_SCORING_CYCLE` and `MAX_CONCURRENT_SCORING_JOBS`.
 
 Scoring remains readiness-gated: it selects only eligible candidates with structured resumes and active, posted jobs with structured JDs. Newly processed records are picked up by a later scoring cycle; processing failures for other records do not block scoring. A scoring cycle is bounded by `MAX_JOBS_PER_SCORING_CYCLE`. The scheduler is periodic, not a job-posted event handler. `POST /jobs/{job_id}/rescore` runs scoring only; it does not sync or process the job. Low-latency integrations should enqueue a composite job-posted workflow after the source application's job transaction commits.
 
 Each stage retries independently: exceptions schedule a short retry without preventing another due stage from running. Partial processing results are recorded and retried on the next normal processing interval rather than every minute; partial scoring retries sooner, with incremental pair selection avoiding completed rule/semantic work. Transient resume/JD processing failures have a 30-minute per-record cooldown. Confirmed missing S3 objects are quarantined instead of retried until the candidate source changes or a manual candidate retry is requested. Partial queue runs use the terminal `partial` status and retain item-level details in `result`. Scheduled stage executions are persisted individually in `workflow_execution_logs`; idle dispatcher ticks are omitted. Scheduled execution does not authenticate through HTTP routes.
 
 `GET /ready` checks PostgreSQL, MySQL, and Redis and returns `503` when any dependency is unavailable. `GET /metrics` exposes API-process Prometheus metrics and requires `read_write` scope. A standalone worker exposes its own metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT/metrics`; its default host is loopback. The metrics include workflow and stage outcomes/durations/queue wait, queue depth, sync freshness/changed rows/target, ranking-query duration, score rows invalidated, scoring jobs and rule-score writes, and cache invalidation attempts. `SYNC_FRESHNESS_TARGET_MINUTES` defaults to 10 minutes, twice the default 5-minute sync cadence; it is an initial operational target, not a guarantee.
+
+Rule scoring checkpoints candidates in pages controlled by `RULE_SCORE_PAGE_SIZE` (default `100`). Every page logs its candidate range and persisted/skipped count. This prevents a large job from holding all candidate scoring work uncommitted until the end. `MAX_CONCURRENT_SCORING_JOBS` defaults to `1` because embedding generation is serialized by the sentence-transformers model lock; concurrent scoring jobs would contend for that lock and hold database transactions. Profile/designation classification is cached in-process with `PROFILE_ROLE_CACHE_SIZE` (default `4096`) so repeated jobs reuse the same candidate profile result. Cache entries are process-local; a worker restart clears them.
 
 During shutdown, the FastAPI lifespan pauses APScheduler and stops the queue worker; interrupted runs are requeued and their leases can also be recovered after expiry. Batch processors and single-record processing services use PostgreSQL claims. Batch claims are renewed before each item; success and normal failure paths release them, and abandoned claims become eligible after the configured timeout. Set `PROCESSING_CLAIM_TIMEOUT_MINUTES` longer than the expected duration of one record-processing attempt. Apply all Alembic migrations before deploying code that uses these claim columns, execution logs, or queue table.
 
@@ -258,7 +297,7 @@ Structured extraction JSON and several list/evidence values are stored as text c
 
 ## Redis and external services
 
-- **Redis async client:** fixed-window per-key rate-limit counter, distributed execution lock, ranked-candidate cache, and scheduler stage timestamps.
+- **Redis async client:** fixed-window per-key rate-limit counter, resource-scoped distributed execution locks, ranked-candidate cache, and database-scoped scheduler stage timestamps.
 - **Redis sync client:** daily Groq token usage; it is separate because Groq extraction may run from a worker thread.
 - **Token accounting:** counts Groq response `total_tokens`, stores a per-calendar-date counter, and expires it after two days. The configured budget check is an application-level gate, not a reservation system.
 - **Groq:** JSON-mode chat completion for resume/JD extraction and semantic review; rate-limit errors are retried up to three times with increasing 15-second multiples. Token accounting errors are logged without failing the Groq call.

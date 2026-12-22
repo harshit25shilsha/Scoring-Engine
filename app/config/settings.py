@@ -45,7 +45,9 @@ class Settings(BaseSettings):
     WORKFLOW_WORKER_ENABLED: bool = True
     WORKFLOW_SCHEDULER_ENABLED: bool = False
     WORKFLOW_WORKER_CONCURRENCY: int = Field(default=3, ge=1)
-    MAX_CONCURRENT_SCORING_JOBS: int = Field(default=3, ge=1)
+    MAX_CONCURRENT_SCORING_JOBS: int = Field(default=1, ge=1)
+    RULE_SCORE_PAGE_SIZE: int = Field(default=100, ge=1)
+    PROFILE_ROLE_CACHE_SIZE: int = Field(default=4096, ge=1)
     WORKER_METRICS_HOST: str = "127.0.0.1"
     WORKER_METRICS_PORT: int = Field(default=8001, ge=1, le=65535)
 
@@ -102,6 +104,44 @@ class Settings(BaseSettings):
     LOCATION_MISMATCH_SCORE: float = Field(default=30.0, ge=0.0, le=100.0)
     LOCATION_ONSITE_MISMATCH_SCORE: float = Field(default=20.0, ge=0.0, le=100.0)
     NO_ACTIVE_DIMENSIONS_SCORE: float = Field(default=50.0, ge=0.0, le=100.0)
+
+    ROLE_WORK_WEIGHT: float = Field(default=0.4, ge=0.0)
+    ROLE_TITLE_WEIGHT: float = Field(default=0.4, ge=0.0)
+    ROLE_PROJECT_WEIGHT: float = Field(default=0.2, ge=0.0)
+    ROLE_RESPONSIBILITY_WEIGHT: float = Field(default=0.2, ge=0.0)
+    # Below this role relevance, the LLM recommendation is replaced.
+    ROLE_REVIEW_THRESHOLD: float = Field(default=75.0, ge=0.0, le=100.0)
+
+    # Profile designation/overview classification (embedding similarity).
+    PROFILE_FAMILY_MIN_SIMILARITY: float = Field(default=0.45, ge=0.0, le=1.0)
+
+    # Employment stability.
+    SHORT_STINT_MONTHS: int = Field(default=12, ge=1)
+    SWITCH_PENALTY_PER_STINT: float = Field(default=15.0, ge=0.0)
+    SWITCH_PENALTY_CAP: float = Field(default=45.0, ge=0.0)
+    GAP_MIN_MONTHS: int = Field(default=3, ge=1)
+    GAP_PENALTY_PER_MONTH: float = Field(default=1.0, ge=0.0)
+    GAP_PENALTY_CAP: float = Field(default=40.0, ge=0.0)
+    # A gap running up to today counts at this share, because the resume date is unknown.
+    TRAILING_GAP_FACTOR: float = Field(default=0.5, ge=0.0, le=1.0)
+    JOB_CHANGE_RATE_THRESHOLD_PER_YEAR: float = Field(default=1.0, ge=0.0)
+    JOB_CHANGE_PENALTY_PER_CHANGE: float = Field(default=10.0, ge=0.0)
+    JOB_CHANGE_PENALTY_CAP: float = Field(default=30.0, ge=0.0)
+
+    # Weights used when the job has no role family yet (not reprocessed).
+    STABILITY_WEIGHT: float = Field(default=0.1, ge=0.0)
+    PROGRESSION_WEIGHT: float = Field(default=0.05, ge=0.0)
+    PROJECT_WEIGHT: float = Field(default=0.1, ge=0.0)
+    PROFILE_WEIGHT: float = Field(default=0.1, ge=0.0)
+
+    # JSON overrides per family or group, e.g. {"hr": {"skills": 0.1}}.
+    CATEGORY_WEIGHTS: str = "{}"
+
+    # Share of the overall score kept when role relevance is zero.
+    ROLE_GATE_FLOOR: float = Field(default=0.1, ge=0.0, le=1.0)
+    ROLE_OVERALL_CAP_FLOOR: float = Field(default=55.0, ge=0.0, le=100.0)
+    ROLE_OVERALL_CAP_BONUS: float = Field(default=30.0, ge=0.0, le=100.0)
+    LISTED_ONLY_SKILL_CREDIT: float = Field(default=0.5, ge=0.0, le=1.0)
 
     FALLBACK_EMBEDDING_BASE_WEIGHT: float = Field(default=0.2, ge=0.0, le=1.0)
     FALLBACK_EMBEDDING_MAX_WEIGHT: float = Field(default=0.5, ge=0.0, le=1.0)

@@ -3,6 +3,7 @@ import json
 from app.core.redis_client import redis_client
 from app.config.logging import logger
 from app.config import settings
+from app.observability.metrics import record_cache_invalidation
 
 CACHE_TTL_SECONDS= settings.CACHE_TTL_SECONDS
 
@@ -52,5 +53,7 @@ async def invalidate_ranked_candidates_cache(job_id: int) -> None:
         if keys_to_delete:
             await redis_client.delete(*keys_to_delete)
             logger.info(f"[cache] invalidated {len(keys_to_delete)} cached entries for job={job_id}")
+        record_cache_invalidation(True)
     except Exception as e:
+        record_cache_invalidation(False)
         logger.error(f"[cache] invalidation failed for job={job_id}: {e}")

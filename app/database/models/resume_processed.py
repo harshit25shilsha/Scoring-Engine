@@ -20,6 +20,7 @@ class ResumeProcessed(Base):
     )
     
     resume_hash: Mapped[str | None] = mapped_column(String(64))
+    resume_source_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
     parse_status: Mapped[str] = mapped_column(String(20), default="PENDING")
     parse_error: Mapped[str | None] = mapped_column(Text)

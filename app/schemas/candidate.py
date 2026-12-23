@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class CandidateResponse(BaseModel):
@@ -13,8 +13,7 @@ class CandidateResponse(BaseModel):
     country: str | None
     candidate_type: str | None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CandidateScoreResponse(BaseModel):
@@ -24,6 +23,5 @@ class CandidateScoreResponse(BaseModel):
     semantic_score: float | None
     recommendation: str | None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
         

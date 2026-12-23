@@ -92,7 +92,7 @@ ROLE_WORK_WEIGHT=0.4
 ROLE_TITLE_WEIGHT=0.4
 ROLE_RESPONSIBILITY_WEIGHT=0.2
 ROLE_REVIEW_THRESHOLD=75
-ROLE_OVERALL_CAP_FLOOR=55
+ROLE_OVERALL_CAP_FLOOR=35
 ROLE_OVERALL_CAP_BONUS=30
 PROFILE_FAMILY_MIN_SIMILARITY=0.45
 CATEGORY_WEIGHTS={}
@@ -163,6 +163,8 @@ POST /jobs/{job_id}/rescore
 X-API-Key: <raw-read-write-key>
 ```
 
+The rescore endpoint fills only missing rule, semantic, and final scores. Existing scores remain unchanged. For a scoring-code change that must update prior pairs, back up the score tables, reset the relevant fields with a reviewed database operation/script, and rescore once per affected job.
+
 Poll the returned `status_url` with the same `read_write` key, then read the
 ranking with the `read` key:
 
@@ -190,17 +192,18 @@ Use separate API and worker services for staging/production:
    alembic upgrade head
    ```
 
-7. Start the API service without `--reload`.
-8. Start one or more standalone worker services with the same database and Redis configuration:
+7. If this is an existing database, back up the score and processed tables. The current cap/profile changes do not alter extraction, so resume/JD reprocessing is not required. If prior score rows must use the new scoring logic, reset the relevant score fields with a reviewed database operation/script before rescore.
+8. Start the API service without `--reload`.
+9. Start one or more standalone worker services with the same database and Redis configuration:
 
    ```powershell
    python -m app.workers.workflow_queue_worker
    ```
 
-9. Verify `GET /ready`, the worker metrics endpoint, and the queue health before enabling the scheduler.
-10. For a fresh database only, complete the bootstrap sequence below. Do not rerun initial sync on ordinary deploys.
-11. After bootstrap, enable the scheduler on the designated instance and restart only that instance.
-12. Monitor `workflow_runs`, `workflow_execution_logs`, rule-score page logs, worker lease renewals, and failed/partial stages.
+10. Verify `GET /ready`, the worker metrics endpoint, and the queue health before enabling the scheduler.
+11. For a fresh database only, complete the bootstrap sequence below. Do not rerun initial sync on ordinary deploys.
+12. After bootstrap, enable the scheduler on the designated instance and restart only that instance.
+13. Monitor `workflow_runs`, `workflow_execution_logs`, rule-score page logs, worker lease renewals, and failed/partial stages.
 
 The worker process is the durable execution service. API restarts should not cancel queued or running worker work. If the API and worker are on separate hosts, both must use the same PostgreSQL database, Redis database, and `.env` values.
 

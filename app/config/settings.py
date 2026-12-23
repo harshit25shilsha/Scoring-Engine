@@ -107,7 +107,6 @@ class Settings(BaseSettings):
 
     ROLE_WORK_WEIGHT: float = Field(default=0.4, ge=0.0)
     ROLE_TITLE_WEIGHT: float = Field(default=0.4, ge=0.0)
-    ROLE_PROJECT_WEIGHT: float = Field(default=0.2, ge=0.0)
     ROLE_RESPONSIBILITY_WEIGHT: float = Field(default=0.2, ge=0.0)
     # Below this role relevance, the LLM recommendation is replaced.
     ROLE_REVIEW_THRESHOLD: float = Field(default=75.0, ge=0.0, le=100.0)
@@ -137,9 +136,7 @@ class Settings(BaseSettings):
     # JSON overrides per family or group, e.g. {"hr": {"skills": 0.1}}.
     CATEGORY_WEIGHTS: str = "{}"
 
-    # Share of the overall score kept when role relevance is zero.
-    ROLE_GATE_FLOOR: float = Field(default=0.1, ge=0.0, le=1.0)
-    ROLE_OVERALL_CAP_FLOOR: float = Field(default=55.0, ge=0.0, le=100.0)
+    ROLE_OVERALL_CAP_FLOOR: float = Field(default=35.0, ge=0.0, le=100.0)
     ROLE_OVERALL_CAP_BONUS: float = Field(default=30.0, ge=0.0, le=100.0)
     LISTED_ONLY_SKILL_CREDIT: float = Field(default=0.5, ge=0.0, le=1.0)
 

@@ -207,6 +207,18 @@ Use separate API and worker services for staging/production:
 
 The worker process is the durable execution service. API restarts should not cancel queued or running worker work. If the API and worker are on separate hosts, both must use the same PostgreSQL database, Redis database, and `.env` values.
 
+### Docker deployment on the existing host
+
+The host-specific Compose stack provisions a dedicated PostgreSQL/pgvector database and Redis instance. It binds the API only to `127.0.0.1:18080`; Nginx serves it under `/scoring-engine/`. MySQL remains the externally configured source database. Keep `.env` private and do not point this stack at another application's database.
+
+```bash
+docker compose up -d postgres redis
+docker compose --profile ops run --rm migrate
+docker compose up -d api
+```
+
+The API's in-process workflow worker is enabled, while the scheduler remains disabled during fresh-database bootstrap. Create the initial key-admin key with `python -m scripts.create_initial_keys` inside the app container and store it securely. Use that key to create a `read_write` key, then run the one-time initial sync and processing sequence below. Enable `WORKFLOW_SCHEDULER_ENABLED=true` only after bootstrap; do not rerun the initial sync for later deployments.
+
 ## Fresh database bootstrap (staging/production)
 
 After provisioning a fresh PostgreSQL database and starting the API plus at least one queue worker, an operator must initialize it in this order. This is a one-time bootstrap for a fresh database, not a step for every deployment or server restart:

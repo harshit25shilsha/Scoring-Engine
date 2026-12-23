@@ -1,0 +1,92 @@
+name: scoring-engine
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: scoring-engine-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - scoring-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - scoring-engine
+
+  redis:
+    image: redis:7-alpine
+    container_name: scoring-engine-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - scoring-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+      - scoring-engine
+
+  migrate:
+    build: .
+    image: scoring-engine-app:local
+    profiles: ["ops"]
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - scoring-engine
+
+  api:
+    build: .
+    image: scoring-engine-app:local
+    container_name: scoring-engine-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --root-path
+      - /scoring-engine
+    ports:
+      - "127.0.0.1:18080:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - scoring-engine
+
+volumes:
+  scoring-postgres-data:
+    name: scoring-engine-postgres-data
+  scoring-redis-data:
+    name: scoring-engine-redis-data
+
+networks:
+  scoring-engine:
+    name: scoring-engine
+    driver: bridge

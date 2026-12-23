@@ -1,10 +1,12 @@
 import asyncio
 import json
 import math
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any
 
-from sqlalchemy import exists, select, text
+from sqlalchemy import exists, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +46,10 @@ from app.services.candidate_eligibility import (
 )
 from app.core.cache import invalidate_ranked_candidates_cache
 from app.observability.metrics import record_rule_score_batch
+from app.repositories.postgres.resume_span_embeddings import (
+    load_resume_span_embeddings,
+    store_resume_span_embeddings,
+)
 
 from app.scoring.role_relevance import (
     assess_role, assess_projects, assess_profile, relevant_work,
@@ -57,7 +63,15 @@ class RuleScoringService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def score_job_against_all_candidates(self, job_id: int) -> dict:
+    async def score_job_against_all_candidates(
+        self,
+        job_id: int,
+        *,
+        progress_callback: Callable[
+            [str, int, int | None],
+            Awaitable[None],
+        ] | None = None,
+    ) -> dict:
         job_raw = await self.db.get(JobRaw, job_id)
         if job_raw is None:
             return {"job_id": job_id, "status": "job_not_ready"}
@@ -89,8 +103,38 @@ class RuleScoringService:
         scored, skipped = 0, 0
         page_number = 0
         after_candidate_id = None
+        processed_count = 0
+        total_count = None
+
+        if progress_callback is not None:
+            total_count = (
+                await self.db.execute(
+                    select(func.count())
+                    .select_from(ResumeProcessed)
+                    .join(
+                        CandidateRaw,
+                        CandidateRaw.candidate_id
+                        == ResumeProcessed.candidate_id,
+                    )
+                    .where(
+                        ResumeProcessed.structured_json.is_not(None),
+                        *candidate_resume_ready_conditions(),
+                        *candidate_eligibility_conditions(),
+                        ~exists(
+                            select(CandidateJobScore.id).where(
+                                CandidateJobScore.job_id == job_id,
+                                CandidateJobScore.candidate_id
+                                == ResumeProcessed.candidate_id,
+                                CandidateJobScore.rule_score.is_not(None),
+                            )
+                        ),
+                    )
+                )
+            ).scalar_one()
+            await progress_callback("rule_scoring", 0, total_count)
 
         while True:
+            page_started = perf_counter()
             page_query = (
                 select(ResumeProcessed)
                 .join(
@@ -115,22 +159,25 @@ class RuleScoringService:
                 page_query = page_query.where(
                     ResumeProcessed.candidate_id > after_candidate_id
                 )
+            page_query_started = perf_counter()
             result = await self.db.execute(
                 page_query.order_by(ResumeProcessed.candidate_id).limit(
                     settings.RULE_SCORE_PAGE_SIZE
                 )
             )
+            page_query_seconds = perf_counter() - page_query_started
             resumes = result.scalars().all()
             if not resumes:
                 break
             page_number += 1
             after_candidate_id = resumes[-1].candidate_id
             logger.info(
-                f"[rule-score] job={job_id} page={page_number} "
+                f"[rule-score] job={job_id} page={page_number} started "
                 f"candidates={len(resumes)} "
                 f"candidate_range={resumes[0].candidate_id}-{after_candidate_id}"
             )
 
+            candidate_query_started = perf_counter()
             candidates_result = await self.db.execute(
                 select(CandidateRaw).where(
                     CandidateRaw.candidate_id.in_([r.candidate_id for r in resumes]),
@@ -138,12 +185,14 @@ class RuleScoringService:
                     *candidate_eligibility_conditions(),
                 )
             )
+            candidate_query_seconds = perf_counter() - candidate_query_started
             candidates_by_id = {
                 c.candidate_id: c for c in candidates_result.scalars().all()
             }
 
             pending_scores = []
             input_versions: dict[int, tuple] = {}
+            pair_started = perf_counter()
             for resume in resumes:
                 candidate_raw = candidates_by_id.get(resume.candidate_id)
                 if candidate_raw is None:
@@ -180,18 +229,40 @@ class RuleScoringService:
                 else:
                     skipped += 1
 
+            pair_seconds = perf_counter() - pair_started
+            persistence_seconds = 0.0
             if pending_scores:
+                persistence_started = perf_counter()
                 persisted = await self._persist_score_batch(
                     pending_scores,
                     input_versions=input_versions,
                     job_version=job_version,
                 )
+                persistence_seconds = perf_counter() - persistence_started
                 scored += persisted
                 skipped += len(pending_scores) - persisted
                 logger.info(
                     f"[rule-score] job={job_id} page={page_number} "
                     f"persisted={persisted} skipped={len(pending_scores) - persisted}"
                 )
+
+            processed_count += len(resumes)
+            if progress_callback is not None:
+                progress_total = max(total_count or processed_count, processed_count)
+                await progress_callback(
+                    "rule_scoring",
+                    processed_count,
+                    progress_total,
+                )
+
+            logger.info(
+                f"[rule-score] job={job_id} page={page_number} completed "
+                f"page_seconds={perf_counter() - page_started:.3f} "
+                f"page_query_seconds={page_query_seconds:.3f} "
+                f"candidate_query_seconds={candidate_query_seconds:.3f} "
+                f"pair_seconds={pair_seconds:.3f} "
+                f"persistence_seconds={persistence_seconds:.3f}"
+            )
 
             if len(resumes) < settings.RULE_SCORE_PAGE_SIZE:
                 break
@@ -242,8 +313,15 @@ class RuleScoringService:
             job_structured.get("required_skills"),
             job_structured.get("preferred_skills"),
         )
-        semantic_matches, text_evidence, search_evidence = await self._semantic_skill_evidence(
-            candidate_skills, job_skills, resume_text
+        semantic_matches, text_evidence, search_evidence = (
+            await self._semantic_skill_evidence(
+                candidate_skills,
+                job_skills,
+                resume_text,
+                db=self.db,
+                candidate_id=candidate_raw.candidate_id,
+                resume_hash=resume.resume_hash,
+            )
         )
 
         skills_result = score_skills(
@@ -440,7 +518,13 @@ class RuleScoringService:
 
     @staticmethod
     async def _semantic_skill_evidence(
-        candidate_skills: list[str], job_skills: list[str], resume_text: str
+        candidate_skills: list[str],
+        job_skills: list[str],
+        resume_text: str,
+        *,
+        db: AsyncSession | None = None,
+        candidate_id: int | None = None,
+        resume_hash: str | None = None,
     ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, Any]]]:
         if not job_skills:
             return {}, {}, {}
@@ -460,11 +544,38 @@ class RuleScoringService:
         if not spans or not texts:
             return {}, {}, {}
 
-        vectors = await asyncio.to_thread(
-            EmbeddingService().generate_batch,
-            texts,
-        )
-        vector_by_text = dict(zip(texts, vectors))
+        vector_by_text: dict[str, list[float]] = {}
+        loaded_span_vectors: set[str] = set()
+        if db is not None and candidate_id is not None and resume_hash:
+            loaded_vectors = await load_resume_span_embeddings(
+                db,
+                candidate_id,
+                resume_hash,
+                spans,
+            )
+            vector_by_text.update(loaded_vectors)
+            loaded_span_vectors.update(loaded_vectors)
+
+        missing_texts = [text for text in texts if text not in vector_by_text]
+        if missing_texts:
+            vectors = await asyncio.to_thread(
+                EmbeddingService().generate_batch,
+                missing_texts,
+            )
+            vector_by_text.update(zip(missing_texts, vectors))
+
+        if db is not None and candidate_id is not None and resume_hash:
+            generated_span_vectors = {
+                span: vector_by_text[span]
+                for span in spans
+                if span not in loaded_span_vectors
+            }
+            await store_resume_span_embeddings(
+                db,
+                candidate_id,
+                resume_hash,
+                generated_span_vectors,
+            )
 
         def similarity(left: list[float], right: list[float]) -> float:
             return math.fsum(a * b for a, b in zip(left, right))

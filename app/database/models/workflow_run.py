@@ -28,6 +28,18 @@ class WorkflowRun(Base):
             name="ck_workflow_runs_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_workflow_runs_attempt_count"),
+        CheckConstraint(
+            "processed_count >= 0",
+            name="ck_workflow_runs_processed_count",
+        ),
+        CheckConstraint(
+            "total_count IS NULL OR total_count >= 0",
+            name="ck_workflow_runs_total_count",
+        ),
+        CheckConstraint(
+            "total_count IS NULL OR processed_count <= total_count",
+            name="ck_workflow_runs_progress_bounds",
+        ),
         Index(
             "ix_workflow_runs_claim",
             "status",
@@ -72,6 +84,22 @@ class WorkflowRun(Base):
     )
     attempt_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
+    )
+    current_stage: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    processed_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    total_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    progress_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
     available_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

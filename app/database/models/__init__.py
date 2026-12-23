@@ -8,8 +8,9 @@ from .candidate_job_score import CandidateJobScore
 from .api_key import ApiKey
 from .workflow_execution_log import WorkflowExecutionLog
 from .workflow_run import WorkflowRun
+from .resume_span_embedding import ResumeSpanEmbedding
 __all__ = [
     "CandidateRaw", "JobRaw", "SyncMetadata",
     "ResumeProcessed", "JobProcessed", "JobStatusRetention", "CandidateJobScore",
-    "ApiKey", "WorkflowExecutionLog", "WorkflowRun",
+    "ApiKey", "WorkflowExecutionLog", "WorkflowRun", "ResumeSpanEmbedding",
 ]

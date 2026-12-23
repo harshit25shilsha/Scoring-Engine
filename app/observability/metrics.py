@@ -94,6 +94,18 @@ CACHE_INVALIDATIONS = Counter(
     ("outcome", "process_role"),
     registry=REGISTRY,
 )
+EMBEDDING_CACHE_EVENTS = Counter(
+    "scoring_engine_embedding_cache_events_total",
+    "Embedding cache hits, misses, and evictions.",
+    ("outcome", "process_role"),
+    registry=REGISTRY,
+)
+EMBEDDING_CACHE_ENTRIES = Gauge(
+    "scoring_engine_embedding_cache_entries",
+    "Current number of entries in the embedding cache.",
+    ("process_role",),
+    registry=REGISTRY,
+)
 
 WORKFLOW_QUEUE_WAIT = Histogram(
     "scoring_engine_workflow_queue_wait_seconds",
@@ -154,6 +166,14 @@ def record_scoring_job(outcome: str, duration_seconds: float) -> None:
 def record_cache_invalidation(succeeded: bool) -> None:
     outcome = "success" if succeeded else "failure"
     CACHE_INVALIDATIONS.labels(outcome, _PROCESS_ROLE).inc()
+
+
+def record_embedding_cache_event(outcome: str) -> None:
+    EMBEDDING_CACHE_EVENTS.labels(outcome, _PROCESS_ROLE).inc()
+
+
+def record_embedding_cache_size(entries: int) -> None:
+    EMBEDDING_CACHE_ENTRIES.labels(_PROCESS_ROLE).set(entries)
 
 def record_queue_wait(workflow_type: str, wait_seconds: float) -> None:
     WORKFLOW_QUEUE_WAIT.labels(workflow_type, _PROCESS_ROLE).observe(wait_seconds)

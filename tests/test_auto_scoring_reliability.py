@@ -2,7 +2,7 @@ import asyncio
 from collections import OrderedDict
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 
@@ -195,6 +195,63 @@ async def test_rule_scoring_uses_configured_page_size(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rule_scoring_reports_page_progress(monkeypatch):
+    job = SimpleNamespace(jd_processed=True, last_synced_at=None)
+    processed_job = SimpleNamespace(
+        parse_status="STRUCTURED",
+        structured_json="{}",
+        embedding=None,
+        processed_at=None,
+        jd_hash=None,
+    )
+    resume = SimpleNamespace(candidate_id=1, processed_at=None, resume_hash=None)
+    candidate = SimpleNamespace(candidate_id=1, last_synced_at=None)
+    count_result = SimpleNamespace(scalar_one=lambda: 1)
+    resume_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [resume])
+    )
+    candidate_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [candidate])
+    )
+    empty_result = SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: [])
+    )
+    db = SimpleNamespace(
+        get=AsyncMock(side_effect=[job, processed_job]),
+        execute=AsyncMock(
+            side_effect=[
+                count_result,
+                resume_result,
+                candidate_result,
+                empty_result,
+            ]
+        ),
+    )
+    service = RuleScoringService(db)
+    service._fetch_bulk_similarities = AsyncMock(return_value={})
+    service._score_pair = AsyncMock(return_value={"candidate_id": 1, "job_id": 101})
+    service._persist_score_batch = AsyncMock(return_value=1)
+    progress_callback = AsyncMock()
+    monkeypatch.setattr(
+        rule_scoring_service, "is_job_posted", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        rule_scoring_service, "invalidate_ranked_candidates_cache", AsyncMock()
+    )
+    monkeypatch.setattr(rule_scoring_service.settings, "RULE_SCORE_PAGE_SIZE", 1)
+
+    await service.score_job_against_all_candidates(
+        101,
+        progress_callback=progress_callback,
+    )
+
+    assert progress_callback.await_args_list == [
+        call("rule_scoring", 0, 1),
+        call("rule_scoring", 1, 1),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_rule_persistence_does_not_reset_completed_score(monkeypatch):
     existing = SimpleNamespace(candidate_id=1, rule_score=90.0)
     result = SimpleNamespace(
@@ -377,6 +434,60 @@ async def test_rule_embedding_work_does_not_block_event_loop(monkeypatch):
     assert matches
 
 
+@pytest.mark.asyncio
+async def test_rule_embedding_evidence_reuses_persistent_span_vectors(monkeypatch):
+    load_calls = []
+    store_calls = []
+    generated_texts = []
+
+    async def load_vectors(db, candidate_id, resume_hash, spans):
+        load_calls.append((db, candidate_id, resume_hash, spans))
+        return {"Stored span": [1.0, 0.0]}
+
+    async def store_vectors(db, candidate_id, resume_hash, vectors):
+        store_calls.append((db, candidate_id, resume_hash, vectors))
+
+    def generate_batch(_self, texts):
+        generated_texts.extend(texts)
+        return [[1.0, 0.0] if text == "Python" else [0.0, 1.0] for text in texts]
+
+    monkeypatch.setattr(
+        rule_scoring_service,
+        "load_resume_span_embeddings",
+        load_vectors,
+    )
+    monkeypatch.setattr(
+        rule_scoring_service,
+        "store_resume_span_embeddings",
+        store_vectors,
+    )
+    monkeypatch.setattr(
+        rule_scoring_service,
+        "split_text_spans",
+        lambda *_args: ["Stored span", "New span"],
+    )
+    monkeypatch.setattr(EmbeddingService, "__init__", lambda _self: None)
+    monkeypatch.setattr(EmbeddingService, "generate_batch", generate_batch)
+
+    db = AsyncMock()
+    await RuleScoringService._semantic_skill_evidence(
+        ["Python"],
+        ["Python"],
+        "resume text",
+        db=db,
+        candidate_id=123,
+        resume_hash="resume-hash",
+    )
+
+    assert load_calls == [
+        (db, 123, "resume-hash", ["Stored span", "New span"])
+    ]
+    assert generated_texts == ["Python", "New span"]
+    assert store_calls == [
+        (db, 123, "resume-hash", {"New span": [0.0, 1.0]})
+    ]
+
+
 def test_embedding_batch_reuses_cached_and_duplicate_text_embeddings(monkeypatch):
     class FakeModel:
         def __init__(self):
@@ -399,6 +510,16 @@ def test_embedding_batch_reuses_cached_and_duplicate_text_embeddings(monkeypatch
         "app.embeddings.embedding_service.settings.EMBEDDINGS_DIMENSIONS",
         2,
     )
+    cache_events = []
+    cache_sizes = []
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.record_embedding_cache_event",
+        cache_events.append,
+    )
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.record_embedding_cache_size",
+        cache_sizes.append,
+    )
 
     service = EmbeddingService()
     first = service.generate_batch(["resume span", "resume span", "job skill"])
@@ -413,6 +534,42 @@ def test_embedding_batch_reuses_cached_and_duplicate_text_embeddings(monkeypatch
         ["resume span", "job skill"],
         ["new span"],
     ]
+    assert cache_events == ["miss", "miss", "miss", "hit", "miss"]
+    assert cache_sizes == [2, 3]
+
+
+def test_embedding_cache_records_eviction(monkeypatch):
+    class FakeModel:
+        def encode(self, texts, *, normalize_embeddings, batch_size):
+            return [[float(len(text)), 1.0] for text in texts]
+
+    monkeypatch.setattr(EmbeddingService, "_model", FakeModel())
+    monkeypatch.setattr(EmbeddingService, "_embedding_cache", OrderedDict())
+    monkeypatch.setattr(EmbeddingService, "_cache_max_entries", 1)
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.settings.EMBEDDING_MODEL_NAME",
+        "test-model",
+    )
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.settings.EMBEDDINGS_DIMENSIONS",
+        2,
+    )
+    cache_events = []
+    cache_sizes = []
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.record_embedding_cache_event",
+        cache_events.append,
+    )
+    monkeypatch.setattr(
+        "app.embeddings.embedding_service.record_embedding_cache_size",
+        cache_sizes.append,
+    )
+
+    service = EmbeddingService()
+    service.generate_batch(["first", "second"])
+
+    assert cache_events == ["miss", "miss", "eviction"]
+    assert cache_sizes == [1]
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ from app.services.semantic_scoring_service import SemanticScoringService
 from app.services.candidate_eligibility import is_candidate_eligible
 from app.services.candidate_eligibility import is_candidate_resume_ready
 from app.services import resume_processing_service
+from app.services import resume_span_embedding_backfill_service
 from app.services.resume_processing_service import ResumeProcessingService
 from app.sync import candidate_sync
 from app.sync.candidate_sync import CandidateSyncService
@@ -984,6 +985,105 @@ async def test_resume_processing_result_change_invalidates_existing_scores(monke
 
 
 @pytest.mark.asyncio
+async def test_resume_processing_stores_span_embeddings(monkeypatch):
+    existing = SimpleNamespace(
+        structured_json='{"skills":["old"]}',
+        parse_status="STRUCTURED",
+    )
+    db = SimpleNamespace(
+        get=AsyncMock(return_value=existing),
+        commit=AsyncMock(),
+    )
+    store_embeddings = AsyncMock()
+    monkeypatch.setattr(
+        resume_processing_service,
+        "store_resume_span_embeddings",
+        store_embeddings,
+    )
+    monkeypatch.setattr(
+        resume_processing_service,
+        "invalidate_candidate_scores",
+        AsyncMock(return_value=[]),
+    )
+
+    await ResumeProcessingService(db)._store_result(
+        candidate_id=340,
+        resume_text="resume",
+        cleaned_text="clean resume",
+        structured_json='{"skills":["new"]}',
+        embedding=[1.0, 0.0],
+        resume_hash="resume-hash",
+        parse_status="STRUCTURED",
+        parse_error=None,
+        span_embeddings={"Clean resume": [1.0, 0.0]},
+    )
+
+    store_embeddings.assert_awaited_once_with(
+        db,
+        340,
+        "resume-hash",
+        {"Clean resume": [1.0, 0.0]},
+    )
+    db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_resume_span_embedding_backfill_stores_all_resume_spans(monkeypatch):
+    resume = SimpleNamespace(
+        candidate_id=340,
+        resume_hash="resume-hash",
+        cleaned_text="clean resume",
+        resume_text="raw resume",
+    )
+    db = SimpleNamespace(
+        execute=AsyncMock(
+            return_value=SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: [resume])
+            )
+        ),
+        commit=AsyncMock(),
+    )
+
+    class FakeEmbedder:
+        def generate_batch(self, texts):
+            return [[float(index), 1.0] for index, _ in enumerate(texts)]
+
+    store_embeddings = AsyncMock()
+    monkeypatch.setattr(
+        resume_span_embedding_backfill_service,
+        "EmbeddingService",
+        lambda: FakeEmbedder(),
+    )
+    monkeypatch.setattr(
+        resume_span_embedding_backfill_service,
+        "split_text_spans",
+        lambda *_args: ["Clean resume", "Second span"],
+    )
+    monkeypatch.setattr(
+        resume_span_embedding_backfill_service,
+        "store_resume_span_embeddings",
+        store_embeddings,
+    )
+
+    result = await resume_span_embedding_backfill_service.backfill_resume_span_embeddings(
+        db,
+        commit_batch_size=1,
+    )
+
+    assert result == {"candidates": 1, "spans": 2}
+    store_embeddings.assert_awaited_once_with(
+        db,
+        340,
+        "resume-hash",
+        {
+            "Clean resume": [0.0, 1.0],
+            "Second span": [1.0, 1.0],
+        },
+    )
+    assert db.commit.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_resume_processor_retries_same_hash_when_prior_result_was_not_structured():
     existing = SimpleNamespace(
         resume_hash="same-content",
@@ -1010,6 +1110,48 @@ async def test_resume_processor_retries_same_hash_when_prior_result_was_not_stru
     service._store_result.assert_awaited_once()
     assert service._store_result.await_args.kwargs["parse_status"] == "STRUCTURED"
     service._mark_candidate_processed.assert_awaited_once_with(340, True, None)
+
+
+@pytest.mark.asyncio
+async def test_resume_processor_persists_generated_span_embeddings(monkeypatch):
+    existing = SimpleNamespace(
+        resume_hash="same-content",
+        structured_json=None,
+        parse_status="PARSED_ONLY",
+    )
+    service = ResumeProcessingService.__new__(ResumeProcessingService)
+    service.db = SimpleNamespace(get=AsyncMock(return_value=existing))
+    service.extractor = SimpleNamespace(
+        extract=lambda _: {"skills": ["python"]}
+    )
+
+    class FakeEmbedder:
+        def generate(self, _text):
+            return [1.0, 0.0]
+
+        def generate_batch(self, texts):
+            return [[float(index), 1.0] for index, _ in enumerate(texts)]
+
+    service.embedder = FakeEmbedder()
+    service._store_result = AsyncMock()
+    service._mark_candidate_processed = AsyncMock()
+    monkeypatch.setattr(
+        resume_processing_service,
+        "split_text_spans",
+        lambda *_args: ["Clean resume"],
+    )
+
+    outcome = await service.structure_and_store(
+        candidate_id=340,
+        raw_text="resume",
+        cleaned="clean resume",
+        content_hash="same-content",
+    )
+
+    assert outcome["status"] == "structured"
+    assert service._store_result.await_args.kwargs["span_embeddings"] == {
+        "Clean resume": [0.0, 1.0]
+    }
 
 
 @pytest.mark.asyncio

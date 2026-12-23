@@ -1,5 +1,12 @@
 # Run and Use Scoring Engine
 
+> [!IMPORTANT]
+> **Deployment merge flag:** The current code requires a PostgreSQL migration,
+> a one-time span-embedding backfill for existing databases, and separate API
+> and worker processes. Read [Enable the scheduler only after staging
+> verification](#enable-the-scheduler-only-after-staging-verification) before
+> enabling automatic scheduling.
+
 This is the practical, step-by-step guide for running the service and taking records from the source databases through resume/JD processing and candidate ranking. The project is an API service; it does not contain a user interface or a resume-upload endpoint. Resume records must already be in the source MySQL database and their files must be accessible in the configured S3 bucket.
 
 For a route-by-route reference, see [workingapis.md](./workingapis.md). For the detailed component diagram and data model, see [architecture.md](./architecture.md). For exact API scopes, see [auth.md](./auth.md).
@@ -41,8 +48,17 @@ The Alembic revisions add vector columns and indexes but do not install/enable t
 Apply the PostgreSQL schema migrations:
 
 ```powershell
-alembic upgrade head
+python -m alembic upgrade head
+python -m alembic current
 ```
+
+For an existing database, populate persistent resume-span embeddings once:
+
+```powershell
+python -m app.services.resume_span_embedding_backfill_service
+```
+
+The current migration head is `4f8a2c7d1e50`. The backfill is safe to rerun.
 
 The MySQL database is the source system; this app does not migrate or create its schema.
 
@@ -75,13 +91,104 @@ For production, run the queue worker as a separate process/service so scoring wo
 python -m app.workers.workflow_queue_worker
 ```
 
+For an existing staging database, apply the migration and backfill before
+starting the new API and worker services:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m alembic upgrade head
+python -m alembic current
+python -m app.services.resume_span_embedding_backfill_service
+```
+
+Use the staging `.env` for every command. The API service must have
+`WORKFLOW_WORKER_ENABLED=false`; the worker service runs the standalone
+command above. Keep `WORKFLOW_SCHEDULER_ENABLED=false` until the migration,
+backfill, API, and worker are verified.
+
+The workflow status endpoint reports live rule-scoring progress:
+
+```text
+current_stage
+processed_count
+total_count
+progress_percentage
+progress_updated_at
+deadline_at
+```
+
+For the measured 143-candidate job `9068`:
+
+- Original rule scoring: 643 seconds
+- Latest optimized run: 159.8 seconds
+- Initial persistent-span run: 199.7 seconds
+- Warm persistent-span rerun: 37.4 seconds
+
+The warm persistent-span rerun is the expected repeated/rescore behavior.
+
 The worker claims persisted jobs and recovers expired leases. Automatic scheduling is disabled by default; set `WORKFLOW_SCHEDULER_ENABLED=true` on one designated API instance to submit due runs to the same queue.
+
+### Enable the scheduler only after staging verification
+
+> [!WARNING]
+> **Do not enable the scheduler during staging setup.** It may immediately
+> enqueue overdue stages after restart. Complete every prerequisite below
+> before changing `WORKFLOW_SCHEDULER_ENABLED=true`.
+
+Keep `WORKFLOW_SCHEDULER_ENABLED=false` until every prerequisite below is
+complete:
+
+1. The staging database migration is applied and
+   `python -m alembic current` reports `4f8a2c7d1e50`.
+2. Existing processed resumes have completed the span-embedding backfill.
+3. The API process is running with `WORKFLOW_WORKER_ENABLED=false`.
+4. The standalone worker process is running with the same staging `.env`,
+   PostgreSQL database, Redis database, and application version.
+5. `/health` and `/ready` are healthy.
+6. The worker metrics endpoint is reachable.
+7. A manual workflow was submitted and completed successfully.
+8. Initial candidate/job sync and resume/job-description processing have
+   completed for staging.
+9. No migration, backfill, initial sync, or processing operation is active.
+10. Redis cadence state and scheduler interval settings have been reviewed.
+
+Then set the following on exactly one designated API instance:
+
+```env
+WORKFLOW_WORKER_ENABLED=false
+WORKFLOW_SCHEDULER_ENABLED=true
+```
+
+Restart only that API instance. All other API instances must keep
+`WORKFLOW_SCHEDULER_ENABLED=false`. The standalone worker remains a separate
+process.
+
+```text
+Scheduler API instance:
+  WORKFLOW_WORKER_ENABLED=false
+  WORKFLOW_SCHEDULER_ENABLED=true
+  -> queues due scheduled workflows
+
+Normal API instance(s):
+  WORKFLOW_WORKER_ENABLED=false
+  WORKFLOW_SCHEDULER_ENABLED=false
+  -> serves HTTP requests
+
+Standalone worker:
+  -> claims and executes queued workflows
+```
+
+The scheduler creates queued workflow rows; it does not perform the work
+itself. Do not enable it while initial database load or processing is active.
+If a stage is overdue, enabling the scheduler may enqueue it immediately.
 
 Production worker tuning:
 
 - Keep `MAX_CONCURRENT_SCORING_JOBS=1` for the default sentence-transformers model. The model uses a process-wide encode lock, so higher values add contention and hold database transactions without parallel embedding work.
 - Keep `RULE_SCORE_PAGE_SIZE=100` initially. Rule scoring persists each page and logs the candidate range, persisted count, and skipped count.
 - Keep `PROFILE_ROLE_CACHE_SIZE=4096` initially. It caches designation/overview classification within one worker process; restart clears the cache.
+- Keep `EMBEDDING_CACHE_MAX_ENTRIES=8192` initially. Cache enlargement beyond this size did not improve the measured job because it still encoded 11,199 unique texts.
+- Keep `WORKFLOW_MAX_RUNTIME_SECONDS=3600` initially. A workflow that exceeds this deadline is marked failed permanently instead of retrying indefinitely.
 - Run at least two worker loops (`WORKFLOW_WORKER_CONCURRENCY=2`) when processing and scoring should overlap.
 - Run API instances with `WORKFLOW_WORKER_ENABLED=false` and `WORKFLOW_SCHEDULER_ENABLED=false`, except the one designated scheduler instance that has `WORKFLOW_SCHEDULER_ENABLED=true`.
 - Use the same `.env`, PostgreSQL database, Redis database, and application version for API and worker processes.
@@ -236,7 +343,7 @@ Job sync also reads only job ID and eligibility-status metadata for changed sour
 
 Candidate sync also fetches every source candidate's `candidate_id`, `active_status`, `available_for_work`, and `profile_completeness` in a full status snapshot. On both initial and incremental sync it updates these eligibility fields for existing PostgreSQL candidate rows, including candidates no longer returned by the content query. A candidate is eligible only when `active_status=true`, `available_for_work=true`, and `profile_completeness=COMPLETE`; missing or NULL values in these three fields are ineligible. The legacy `is_rejected` column does not affect eligibility. Failed or incomplete snapshots are not applied. Eligibility changes invalidate cached rankings for jobs associated with affected candidates.
 
-The first successful snapshot that sees a job with `job_status != 1` or a posting status other than `POSTED` starts its 24-hour local retention timer. If it becomes active and `POSTED` again, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `alembic upgrade head` before deploying this behavior to create the tracking table.
+The first successful snapshot that sees a job with `job_status != 1` or a posting status other than `POSTED` starts its 24-hour local retention timer. If it becomes active and `POSTED` again, the timer is canceled. After 24 hours, the next successful job sync deletes its `jobs_raw` and `job_processed` data, including the embedding, and clears cached rankings. Candidate score rows are retained as history. Run `python -m alembic upgrade head` before deploying this behavior to create the tracking table.
 
 The candidate source table must provide a resume filename and S3 URL for each candidate you intend to process. The job source table must provide a non-empty job description.
 
@@ -582,14 +689,26 @@ Common symptoms:
 
 ## Operational cautions
 
+> [!IMPORTANT]
+> **Deployment checklist for merging developers:**
+>
+> 1. Apply `python -m alembic upgrade head`.
+> 2. Run `python -m app.services.resume_span_embedding_backfill_service`
+>    once for an existing database.
+> 3. Configure API instances with `WORKFLOW_WORKER_ENABLED=false`.
+> 4. Start a separate standalone worker process.
+> 5. Keep `WORKFLOW_SCHEDULER_ENABLED=false` until health, metrics,
+>    initial sync, initial processing, and a manual workflow are verified.
+> 6. Enable the scheduler on exactly one designated API instance only.
+
 - Groq and embeddings can add latency and cost. Batch workflows deliberately serialize Groq calls and pause between records.
-- Batch and single-record processing use PostgreSQL claims; abandoned claims become recoverable after `PROCESSING_CLAIM_TIMEOUT_MINUTES` (default 30). Keep this timeout longer than the longest expected single-record attempt, and apply `alembic upgrade head` before deploying the claim fields.
+- Batch and single-record processing use PostgreSQL claims; abandoned claims become recoverable after `PROCESSING_CLAIM_TIMEOUT_MINUTES` (default 30). Keep this timeout longer than the longest expected single-record attempt, and apply `python -m alembic upgrade head` before deploying the claim fields.
 - `POST /process-resume/batch-parallel` parallelizes only resume fetch/extract work; it does not parallelize Groq calls.
 - Redis rate limiting is fail-open. Token-budget accounting is also best-effort; do not treat it as a hard provider quota.
 - Manual score overrides preserve the calculated `overall_score` and set the effective ranking score. Current rankings still omit rows until a calculated score exists. See [auth.md](./auth.md) for access requirements.
 - APScheduler is process-local, but its workflow execution is coordinated across replicas through Redis. Redis must be available for background and manual sync, processing, and scoring.
 - On shutdown, the FastAPI lifespan pauses new scheduler ticks and waits for active dispatcher ticks before stopping APScheduler. Active stage workflows are handled by the queue worker's lease and requeue behavior.
-- Apply `alembic upgrade head` to create the `workflow_execution_logs` table before deploying this monitoring change.
+- Apply `python -m alembic upgrade head` to create the `workflow_execution_logs` table before deploying this monitoring change.
 - Execution history is not automatically pruned; apply the deployment's normal database retention policy to `workflow_execution_logs`.
 
 ## Tests

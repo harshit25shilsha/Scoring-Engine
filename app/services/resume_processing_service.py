@@ -7,6 +7,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.logging import logger
+from app.config import settings
 from app.core.cache import invalidate_ranked_candidates_cache
 from app.database.models import CandidateRaw, ResumeProcessed
 from app.embeddings.embedding_service import EmbeddingService
@@ -24,6 +25,10 @@ from app.services.processing_claim_service import (
     release_resume_claim,
 )
 from app.services.candidate_eligibility import is_candidate_eligible
+from app.parsers.skill_parser import split_text_spans
+from app.repositories.postgres.resume_span_embeddings import (
+    store_resume_span_embeddings,
+)
 
 
 class ResumeProcessingService:
@@ -101,6 +106,7 @@ class ResumeProcessingService:
             logger.error(f"[groq] structuring failed for candidate={candidate_id}: {e}")
 
         embedding_vector = None
+        span_embeddings = {}
         if structured:
             try:
                 embedding_vector = await asyncio.to_thread(
@@ -109,6 +115,20 @@ class ResumeProcessingService:
                 )
             except Exception as e:
                 logger.error(f"[embeddings] failed for candidate={candidate_id}: {e}")
+            try:
+                spans = split_text_spans(
+                    cleaned,
+                    settings.SKILL_EVIDENCE_MAX_SPANS,
+                )
+                vectors = await asyncio.to_thread(
+                    self.embedder.generate_batch,
+                    spans,
+                )
+                span_embeddings = dict(zip(spans, vectors))
+            except Exception as e:
+                logger.error(
+                    f"[embeddings] span embedding failed for candidate={candidate_id}: {e}"
+                )
 
         if claim_owner is not None and await refresh_resume_claims(
             self.db, [candidate_id], claim_owner
@@ -125,6 +145,7 @@ class ResumeProcessingService:
             source_fingerprint=source_fingerprint,
             parse_status="STRUCTURED" if structured else "PARSED_ONLY",
             parse_error=structured_error,
+            span_embeddings=span_embeddings,
         )
         await self._mark_candidate_processed(
             candidate_id,
@@ -307,7 +328,7 @@ class ResumeProcessingService:
     async def _store_result(
         self, candidate_id, resume_text, cleaned_text, structured_json,
         embedding, resume_hash, parse_status, parse_error,
-        source_fingerprint=None,
+        source_fingerprint=None, span_embeddings=None,
     ):
         existing = await self.db.get(ResumeProcessed, candidate_id)
         now = datetime.now(timezone.utc)
@@ -335,6 +356,14 @@ class ResumeProcessingService:
                 resume_source_fingerprint=source_fingerprint,
                 parse_status=parse_status, parse_error=parse_error, processed_at=now,
             ))
+
+        if resume_hash and span_embeddings:
+            await store_resume_span_embeddings(
+                self.db,
+                candidate_id,
+                resume_hash,
+                span_embeddings,
+            )
 
         affected_job_ids = []
         if processing_result_changed:

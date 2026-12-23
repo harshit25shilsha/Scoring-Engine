@@ -1,7 +1,10 @@
 import re
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Iterable
 from difflib import SequenceMatcher
+from hashlib import sha256
+from threading import Lock
 
 # Canonical names are returned so resume/JD variants compare consistently.
 SKILL_ALIASES = {
@@ -118,6 +121,10 @@ _PROSE_COLLISION_ALIASES = frozenset({"rest"})
 # (e.g. "js" is also the tail of "React JS").
 _AMBIGUOUS_ALIASES = frozenset({"js", "ts", "py", "rest"})
 
+_SKILL_EVIDENCE_CACHE_MAX_ENTRIES = 4096
+_skill_evidence_cache: OrderedDict[tuple, str | None] = OrderedDict()
+_skill_evidence_cache_lock = Lock()
+
 
 def normalize_skill(value: object) -> str:
     """Normalize spelling and separators without making Java match JavaScript."""
@@ -230,14 +237,12 @@ def split_text_spans(text: str, max_spans: int = 256) -> list[str]:
     return spans
 
 
-def find_skill_evidence(
-    skill: object,
+def _find_skill_evidence_uncached(
+    raw_skill: str,
     text: str,
-    fuzzy_threshold: float = 0.88,
-    max_spans: int = 256,
+    fuzzy_threshold: float,
+    max_spans: int,
 ) -> str | None:
-    """Return a resume line/sentence that lexically supports a skill mention."""
-    raw_skill = str(canonical_skill(skill))
     target_forms = [re.sub(r"\(.*?\)", "", raw_skill).strip()]
     alternatives = re.search(r"\((.*?)\)", raw_skill)
     if alternatives:
@@ -281,6 +286,50 @@ def find_skill_evidence(
             for size in range(max(1, target_length - 1), target_length + 2):
                 for start in range(max(1, len(span_tokens) - size + 1)):
                     phrase = " ".join(span_tokens[start:start + size])
-                    if SequenceMatcher(None, target, phrase).ratio() >= fuzzy_threshold:
+                    matcher = SequenceMatcher(None, target, phrase)
+                    if (
+                        matcher.real_quick_ratio() >= fuzzy_threshold
+                        and matcher.quick_ratio() >= fuzzy_threshold
+                        and matcher.ratio() >= fuzzy_threshold
+                    ):
                         return span
     return None
+
+
+def find_skill_evidence(
+    skill: object,
+    text: str,
+    fuzzy_threshold: float = 0.88,
+    max_spans: int = 256,
+) -> str | None:
+    """Return a resume line/sentence that lexically supports a skill mention."""
+    raw_skill = str(canonical_skill(skill))
+    text_digest = sha256(text.encode("utf-8")).digest()
+    cache_key = (
+        raw_skill,
+        text_digest,
+        len(text),
+        fuzzy_threshold,
+        max_spans,
+    )
+
+    with _skill_evidence_cache_lock:
+        if cache_key in _skill_evidence_cache:
+            result = _skill_evidence_cache.pop(cache_key)
+            _skill_evidence_cache[cache_key] = result
+            return result
+
+    result = _find_skill_evidence_uncached(
+        raw_skill,
+        text,
+        fuzzy_threshold,
+        max_spans,
+    )
+
+    with _skill_evidence_cache_lock:
+        _skill_evidence_cache[cache_key] = result
+        _skill_evidence_cache.move_to_end(cache_key)
+        while len(_skill_evidence_cache) > _SKILL_EVIDENCE_CACHE_MAX_ENTRIES:
+            _skill_evidence_cache.popitem(last=False)
+
+    return result

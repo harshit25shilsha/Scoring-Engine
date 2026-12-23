@@ -33,7 +33,7 @@ For running the workflow from setup through ranking, see [USAGE_GUIDE.md](./USAG
 
 ## Asynchronous workflow responses
 
-Sync, resume/job processing, and scoring `POST` endpoints return **202 Accepted** with `run_id`, `workflow_type`, `status`, and `status_url`. They queue the work; they do not return the completed service result in the POST response. Poll `GET /workflow-runs/{run_id}` until status is `succeeded` or `failed`; the completed service response is in `result`, and a terminal error is in `error`. Supply a stable, unique `Idempotency-Key` header when retrying a submission. Reusing the same key with a different operation or payload returns 409. Workflow contention does not return 409; work waits in the queue.
+Sync, resume/job processing, and scoring `POST` endpoints return **202 Accepted** with `run_id`, `workflow_type`, `status`, and `status_url`. They queue the work; they do not return the completed service result in the POST response. Poll `GET /workflow-runs/{run_id}` until status is `succeeded`, `partial`, or `failed`; the completed service response is in `result`, and a terminal error is in `error`. Supply a stable, unique `Idempotency-Key` header when retrying a submission. Reusing the same key with a different operation or payload returns 409. Workflow contention does not return 409; work waits in the queue.
 
 ## Authentication and scope shorthand
 
@@ -374,7 +374,7 @@ The processing result described below is available as `result` on the workflow r
 
 **Requirements:** Candidate must exist in PostgreSQL, meet all three candidate eligibility conditions, and have a resume URL and filename. The filename extension must be `.pdf` or `.docx`; the object must be accessible in the configured S3 bucket.
 
-**Processing:** Downloads the file, extracts/cleans text, checks a SHA-256 content hash, calls Groq for structured resume data including dated work history and lower-bound experience where stated, adds known-skill matches as a fast path, optionally generates an embedding, stores the result in `resume_processed`, and updates the raw candidate's `resume_processed` flag on structured/parsed-only or unchanged results.
+**Processing:** Downloads the file, extracts/cleans text, checks a SHA-256 content hash, calls Groq for structured resume data including dated work history and lower-bound experience where stated, adds known-skill matches as a fast path, optionally generates an embedding, stores the result in `resume_processed`, and updates the raw candidate's `resume_processed` flag on structured/parsed-only or unchanged results. Structured resumes also generate and persist bounded evidence-span embeddings for reuse by rule scoring.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains the prior processing response: `structured`, `parsed_only`, `unchanged`, `no_resume`, `candidate_not_eligible`, `unsupported_format`, `failed`, or `not_found`, and may include `text_length` or `embedded`.
 
@@ -513,7 +513,16 @@ The handler finds the score row, stores override value/note, the key's name, sou
 
 **Purpose:** Poll a queued sync, processing, scoring, or scheduled workflow after its POST returned `202 Accepted`.
 
-**Response:** `run_id`, `workflow_type`, `trigger_source`, `status`, `attempt_count`, timestamps, `result`, and `error`. Status is `queued`, `running`, `succeeded`, or `failed`. The completed service response is in `result`; terminal failures include an error message.
+**Response:** `run_id`, `workflow_type`, `trigger_source`, `status`, `attempt_count`,
+timestamps, `result`, and `error`. It also reports `current_stage`,
+`processed_count`, `total_count`, `progress_percentage`,
+`progress_updated_at`, and `deadline_at`. Status is `queued`, `running`,
+`succeeded`, `partial`, or `failed`. The completed service response is in
+`result`; terminal failures include an error message.
+
+Rule-scoring runs update progress after each page. `deadline_at` is assigned
+when the worker claims the run. The default runtime deadline is 3,600 seconds,
+controlled by `WORKFLOW_MAX_RUNTIME_SECONDS`.
 
 **Errors:** 404 if the run ID does not exist; 401/403 for authentication/authorization.
 

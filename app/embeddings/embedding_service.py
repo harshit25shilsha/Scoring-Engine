@@ -7,6 +7,10 @@ from sentence_transformers import SentenceTransformer
 
 from app.config import settings
 from app.config.logging import logger
+from app.observability.metrics import (
+    record_embedding_cache_event,
+    record_embedding_cache_size,
+)
 
 
 class EmbeddingService:
@@ -15,7 +19,7 @@ class EmbeddingService:
     _cache_lock = Lock()
     _model_lock = Lock()
     _model_init_lock = Lock()
-    _cache_max_entries = 8192
+    _cache_max_entries = settings.EMBEDDING_CACHE_MAX_ENTRIES
     
     def __init__(self):
         if EmbeddingService._model is None:
@@ -54,8 +58,10 @@ class EmbeddingService:
                     self._embedding_cache.move_to_end(key)
             if cached is not None:
                 results[index] = self._decode_vector(cached)
+                record_embedding_cache_event("hit")
                 continue
 
+            record_embedding_cache_event("miss")
             if key not in missing:
                 missing[key] = (text, [])
             missing[key][1].append(index)
@@ -79,9 +85,13 @@ class EmbeddingService:
                     self._embedding_cache.move_to_end(key)
                     while len(self._embedding_cache) > self._cache_max_entries:
                         self._embedding_cache.popitem(last=False)
+                        record_embedding_cache_event("eviction")
                 decoded = self._decode_vector(encoded)
                 for index in indexes:
                     results[index] = decoded.copy()
+            with self._cache_lock:
+                cache_size = len(self._embedding_cache)
+            record_embedding_cache_size(cache_size)
 
         if any(vector is None for vector in results):
             raise RuntimeError("Embedding batch did not produce a vector for every input.")

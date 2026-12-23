@@ -29,3 +29,5 @@ tests/fixtures/*
 !tests/test_role_relevance.py
 DEPLOYMENT_SUMMARY.md
 .coverage
+rule-score-profile.svg
+*.py-spy.svg

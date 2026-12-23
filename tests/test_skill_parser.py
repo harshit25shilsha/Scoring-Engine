@@ -6,6 +6,8 @@ from sqlalchemy import or_, select
 
 from app.database.models import CandidateRaw, JobRaw, ResumeProcessed, JobProcessed
 from app.database.postgres import PostgresSessionLocal
+from app.parsers import skill_parser
+from app.parsers.skill_parser import find_skill_evidence
 from app.scoring.rule_engine import score_skills
 
 TARGET_DATE_START = datetime(2026, 8, 31, 0, 0, tzinfo=timezone.utc)
@@ -149,3 +151,78 @@ async def test_real_resume_and_job_skill_matches_on_2026_08_31():
             assert isinstance(result["score"], float)
             assert "matched" in result
             assert "missing" in result
+
+
+def test_find_skill_evidence_cache_reuses_only_matching_arguments(monkeypatch):
+    calls = []
+
+    def fake_uncached(raw_skill, text, fuzzy_threshold, max_spans):
+        calls.append((raw_skill, text, fuzzy_threshold, max_spans))
+        return "cached result"
+
+    monkeypatch.setattr(skill_parser, "_find_skill_evidence_uncached", fake_uncached)
+    text = "cache-key-isolation-test"
+
+    assert find_skill_evidence("Kubernetes", text, 0.88, 256) == "cached result"
+    assert find_skill_evidence("Kubernetes", text, 0.88, 256) == "cached result"
+    assert find_skill_evidence("Kubernetes", text, 0.90, 256) == "cached result"
+    assert find_skill_evidence("Kubernetes", text, 0.88, 128) == "cached result"
+    assert find_skill_evidence(
+        "Kubernetes",
+        text + " different",
+        0.88,
+        256,
+    ) == "cached result"
+
+    assert len(calls) == 4
+
+
+def test_find_skill_evidence_quick_ratio_filter_preserves_exact_match(monkeypatch):
+    class FakeMatcher:
+        def __init__(self, _isjunk, target, phrase):
+            assert target == "kubernetes"
+            assert phrase == "kubernets"
+
+        def real_quick_ratio(self):
+            return 0.95
+
+        def quick_ratio(self):
+            return 0.95
+
+        def ratio(self):
+            return 0.95
+
+    monkeypatch.setattr(skill_parser, "SequenceMatcher", FakeMatcher)
+    assert find_skill_evidence(
+        "Kubernetes",
+        "Kubernets in production preserve",
+        0.88,
+        256,
+    ) == "Kubernets in production preserve"
+
+
+def test_find_skill_evidence_quick_ratio_filter_skips_exact_ratio(monkeypatch):
+    class FakeMatcher:
+        ratio_called = False
+
+        def __init__(self, _isjunk, target, phrase):
+            assert target == "kubernetes"
+
+        def real_quick_ratio(self):
+            return 0.50
+
+        def quick_ratio(self):
+            return 0.90
+
+        def ratio(self):
+            type(self).ratio_called = True
+            return 0.95
+
+    monkeypatch.setattr(skill_parser, "SequenceMatcher", FakeMatcher)
+    assert find_skill_evidence(
+        "Kubernetes",
+        "Kubernets in production skip",
+        0.88,
+        256,
+    ) is None
+    assert not FakeMatcher.ratio_called

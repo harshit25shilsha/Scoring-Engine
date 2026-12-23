@@ -1,5 +1,17 @@
 # Architecture and Data Flows
 
+> [!IMPORTANT]
+> **Deployment integration flag:** This branch introduces:
+>
+> - A new `resume_span_embeddings` PostgreSQL table.
+> - A one-time existing-resume span-embedding backfill.
+> - Separate API and standalone worker process topology.
+> - Workflow progress/deadline fields.
+> - A scheduler enablement sequence that must occur after staging verification.
+>
+> Deploying only the Python code without the migration/backfill and
+> API/worker separation is incomplete.
+
 This guide describes the behavior implemented in the repository. The service is a single FastAPI application backed by asynchronous SQLAlchemy sessions. MySQL is the source of candidate/job records; PostgreSQL stores synchronized raw records, processed content, embeddings, score rows, sync cursors, and API-key metadata. Redis supports request controls and cache/budget state. Groq, S3, and Sentence-Transformers are used in processing and scoring.
 
 ## At a glance
@@ -252,9 +264,28 @@ Workers claim work with PostgreSQL `FOR UPDATE SKIP LOCKED` and expiring leases.
 
 Accepted workflow POSTs return `202` with a run ID; clients poll `GET /workflow-runs/{run_id}` for the terminal result/error. Each enabled app process starts `WORKFLOW_WORKER_CONCURRENCY` in-process worker loops. For local single-terminal use, leave `WORKFLOW_WORKER_ENABLED=true` and run Uvicorn without `--reload` during long jobs. A reload cancels active in-process attempts and requeues them; the restarted worker claims them again. On a new claim, the worker clears the previous attempt's error and logs the run ID. `started_at` remains the first attempt's timestamp; use `attempt_count` and the claim log to distinguish retries. For production, the worker can run separately from the API process. Scheduler due-stage timestamps persist in Redis and are namespaced by `POSTGRES_DB`; an overdue stage can be enqueued immediately after restart. For first-time bootstrap, disable the scheduler, complete initial sync and processing, then enable it. This does not cancel workflows that were already queued.
 
-For local development, the queue worker starts with the FastAPI lifespan, while automatic scheduling is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`. In production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate service. Enable the scheduler on one designated instance only. Apply `alembic upgrade head` before deploying this behavior. If a client receives 202, the work is durably accepted; if PostgreSQL is unavailable before enqueue, the request fails and the client should retry with the same idempotency key.
+For local development, the queue worker starts with the FastAPI lifespan, while automatic scheduling is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`. In production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate service. Enable the scheduler on one designated instance only. Apply `python -m alembic upgrade head` before deploying this behavior. Existing databases must also run `python -m app.services.resume_span_embedding_backfill_service` once. If a client receives 202, the work is durably accepted; if PostgreSQL is unavailable before enqueue, the request fails and the client should retry with the same idempotency key.
+
+The scheduler must remain false until the migration, existing-resume
+backfill, API/worker separation, health checks, worker metrics, manual
+workflow execution, initial sync, and initial processing are verified. Then
+set `WORKFLOW_SCHEDULER_ENABLED=true` on exactly one designated API instance
+and restart only that instance. Other API instances remain false. The
+standalone worker remains responsible for executing queued workflows.
+
+Workflow rows now include `current_stage`, `processed_count`, `total_count`,
+`progress_updated_at`, and `deadline_at`. Rule scoring updates progress after
+each page. `WORKFLOW_MAX_RUNTIME_SECONDS` assigns a runtime deadline when a
+run is claimed; deadline expiry permanently fails the run rather than
+retrying it indefinitely.
 
 ## Scheduled jobs
+
+> [!CAUTION]
+> **Scheduler enablement is final, not bootstrap.** Keep
+> `WORKFLOW_SCHEDULER_ENABLED=false` until migration, backfill, initial sync,
+> initial processing, health checks, worker metrics, and manual workflow
+> verification are complete. Enable it on exactly one designated API instance.
 
 When `WORKFLOW_SCHEDULER_ENABLED=true`, APScheduler checks due stages every minute. The dispatcher uses a 60-second misfire grace period, allows only one dispatcher instance, and coalesces missed ticks. A short event-loop or host scheduling delay therefore does not discard a dispatcher check; delays longer than the grace period can still miss a tick.
 
@@ -307,7 +338,23 @@ Structured extraction JSON and several list/evidence values are stored as text c
 
 ## Migrations and tests
 
-`alembic/env.py` loads the PostgreSQL URL from application settings and uses model metadata for migration context. Apply schema revisions with `alembic upgrade head`. Migration files under `alembic/versions/` capture the evolving raw/processed, vector, score, API-key, and override schema.
+`alembic/env.py` loads the PostgreSQL URL from application settings and uses model metadata for migration context. Apply schema revisions with `python -m alembic upgrade head`. The current staging/production migration head is `4f8a2c7d1e50`. Existing databases must also run `python -m app.services.resume_span_embedding_backfill_service` once after applying the migration. Migration files under `alembic/versions/` capture the evolving raw/processed, vector, score, API-key, workflow, and span-embedding schema.
+
+### Measured rule-scoring performance
+
+The 143-candidate job `9068` was measured on the same application/database:
+
+| Stage | Duration |
+|---|---:|
+| Original baseline | 643 seconds |
+| Fuzzy-matching optimization | 159.8 seconds |
+| Initial persistent-span run | 199.7 seconds |
+| Warm persistent-span rerun | 37.4 seconds |
+
+The initial persistent-span run generated and stored 9,917 span vectors.
+The warm rerun reused those vectors. The warm result is the representative
+repeated/rescore behavior. Cache enlargement beyond 8,192 entries did not
+reduce the measured run because it still encoded 11,199 unique texts.
 
 Run automated tests with `python -m pytest -q`. Focused scoring tests include 13 resume/JD fixtures across industries and seniority levels, including missing JD sections and accented non-English text. The focused command and latest user-reported result are recorded in [SCORING_FIX_ANALYSIS.md](./SCORING_FIX_ANALYSIS.md).
 

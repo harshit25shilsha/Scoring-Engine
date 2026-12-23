@@ -1,5 +1,23 @@
 # Scoring Engine
 
+> [!IMPORTANT]
+> **Staging/production merge flag:** This branch changes deployment topology
+> and database schema. Before deploying, read
+> [Production deployment checklist](#production-deployment-checklist) and
+> [When to enable the scheduler](#when-to-enable-the-scheduler).
+>
+> Required changes:
+>
+> - Run `python -m alembic upgrade head`.
+> - Run `python -m app.services.resume_span_embedding_backfill_service`
+>   once for an existing database.
+> - Run API and workflow worker as separate processes.
+> - Set `WORKFLOW_WORKER_ENABLED=false` on every API instance.
+> - Keep `WORKFLOW_SCHEDULER_ENABLED=false` until migration, backfill,
+>   initial sync, initial processing, health checks, worker metrics, and a
+>   manual workflow are verified.
+> - Enable the scheduler on exactly one designated API instance only.
+
 Scoring Engine is an asynchronous FastAPI service that copies candidates and selected job content from a source MySQL database into PostgreSQL, separately reconciles job posting statuses, processes resumes and job descriptions, and calculates candidate-to-job scores. It exposes protected REST endpoints and a durable PostgreSQL workflow queue. A queue worker runs by default for local use; periodic sync, processing, and scoring are opt-in.
 
 There is no web UI in this repository. Clients integrate through the API.
@@ -123,7 +141,7 @@ The numeric values above are examples, not project-prescribed production values.
 Run database migrations against PostgreSQL and create the first key-admin key:
 
 ```powershell
-alembic upgrade head
+python -m alembic upgrade head
 python -m scripts.create_initial_keys
 ```
 
@@ -179,20 +197,31 @@ For the local single-terminal setup, keep `WORKFLOW_WORKER_ENABLED=true`; the qu
 
 ## Production deployment checklist
 
+> [!WARNING]
+> **Do not deploy only the application code.** A staging/production merge
+> must apply the migration and span-embedding backfill before starting the
+> new API/worker processes. The API and worker must be separate services.
+
 Use separate API and worker services for staging/production:
 
 1. Deploy the same application version and `.env` to API and worker hosts.
 2. Set `WORKFLOW_WORKER_ENABLED=false` on all API instances.
 3. Set `WORKFLOW_SCHEDULER_ENABLED=false` on all API instances during initial deployment/bootstrap.
 4. Set `WORKFLOW_SCHEDULER_ENABLED=true` on exactly one designated API instance after bootstrap.
-5. Set `MAX_CONCURRENT_SCORING_JOBS=1`, `RULE_SCORE_PAGE_SIZE=100`, and `PROFILE_ROLE_CACHE_SIZE=4096` initially.
+5. Set `MAX_CONCURRENT_SCORING_JOBS=1`, `RULE_SCORE_PAGE_SIZE=100`, `PROFILE_ROLE_CACHE_SIZE=4096`, `EMBEDDING_CACHE_MAX_ENTRIES=8192`, and `WORKFLOW_MAX_RUNTIME_SECONDS=3600` initially.
 6. Run migrations before starting the new application:
 
    ```powershell
-   alembic upgrade head
+   python -m alembic upgrade head
    ```
 
-7. If this is an existing database, back up the score and processed tables. The current cap/profile changes do not alter extraction, so resume/JD reprocessing is not required. If prior score rows must use the new scoring logic, reset the relevant score fields with a reviewed database operation/script before rescore.
+7. If this is an existing database, back up the score and processed tables, then populate persistent resume-span embeddings:
+
+   ```powershell
+   python -m app.services.resume_span_embedding_backfill_service
+   ```
+
+   The backfill is required once for existing processed resumes. Newly processed resumes store span embeddings automatically. Resume/JD reprocessing is not required for this change.
 8. Start the API service without `--reload`.
 9. Start one or more standalone worker services with the same database and Redis configuration:
 
@@ -207,6 +236,177 @@ Use separate API and worker services for staging/production:
 
 The worker process is the durable execution service. API restarts should not cancel queued or running worker work. If the API and worker are on separate hosts, both must use the same PostgreSQL database, Redis database, and `.env` values.
 
+### Existing staging database deployment
+
+> [!IMPORTANT]
+> **Existing staging database:** Apply the migration and backfill before
+> starting the new API/worker processes. Do not use the API process as the
+> worker for staging.
+
+The staging database must receive the migration and backfill before the new
+API/worker processes are started. Run these commands from the repository root
+with the staging `.env` active:
+
+```powershell
+# Install the exact deployed dependencies.
+python -m pip install -r requirements.txt
+
+# Apply the resume-span embedding table migration.
+python -m alembic upgrade head
+python -m alembic current
+
+# Populate span embeddings for existing processed resumes.
+python -m app.services.resume_span_embedding_backfill_service
+```
+
+`alembic current` must report revision `4f8a2c7d1e50` as the current head.
+The backfill is safe to rerun because the database write uses
+`ON CONFLICT DO NOTHING`.
+
+For the staging API service, set:
+
+```env
+WORKFLOW_WORKER_ENABLED=false
+WORKFLOW_SCHEDULER_ENABLED=false
+EMBEDDING_CACHE_MAX_ENTRIES=8192
+WORKFLOW_MAX_RUNTIME_SECONDS=3600
+```
+
+Start the API service:
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+Start a separate worker service with the same staging `.env`, PostgreSQL
+database, Redis database, and application version:
+
+```powershell
+python -m app.workers.workflow_queue_worker
+```
+
+Verify:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8080/health"
+$headers = @{ "X-API-Key" = "<read_write API key>" }
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8001/metrics" -Headers $headers
+```
+
+The worker metrics endpoint is available on `WORKER_METRICS_HOST` and
+`WORKER_METRICS_PORT`. Keep `WORKFLOW_SCHEDULER_ENABLED=false` until the API,
+worker, migration, and backfill are verified.
+
+### When to enable the scheduler
+
+> [!CAUTION]
+> **Scheduler enablement is a separate, final staging step.** Do not enable
+> it while migration, backfill, initial sync, or processing is active.
+
+Do not enable automatic scheduling during the initial staging deployment.
+The scheduler only creates durable scheduled workflow rows; it does not
+execute them. The standalone worker executes those rows.
+
+Enable `WORKFLOW_SCHEDULER_ENABLED=true` only after all of the following
+conditions are true:
+
+1. `python -m alembic current` reports `4f8a2c7d1e50`.
+2. The resume-span embedding backfill has completed for existing processed
+   resumes.
+3. The API process is running with `WORKFLOW_WORKER_ENABLED=false`.
+4. A standalone worker process is running with the same staging `.env`,
+   PostgreSQL database, Redis database, and application version.
+5. `/health` and `/ready` return healthy responses.
+6. The worker metrics endpoint is reachable and shows the worker process.
+7. A manual workflow, such as `POST /generate-score/{job_id}`, was queued,
+   claimed, completed, and produced the expected score rows.
+8. Initial candidate/job sync and resume/job-description processing are
+   complete for the staging database.
+9. No migration, backfill, initial sync, or processing operation is still
+   running.
+10. The staging operator has confirmed that the scheduler interval settings
+    are appropriate and that Redis cadence state is expected.
+
+When the prerequisites are met, set the following on **exactly one**
+designated API instance:
+
+```env
+WORKFLOW_WORKER_ENABLED=false
+WORKFLOW_SCHEDULER_ENABLED=true
+```
+
+Restart only that designated API instance. Every other API instance must
+remain:
+
+```env
+WORKFLOW_WORKER_ENABLED=false
+WORKFLOW_SCHEDULER_ENABLED=false
+```
+
+The standalone worker remains running separately. Do not enable the scheduler
+on every API instance, because the scheduler is a process-local APScheduler
+whose due-stage execution is coordinated through Redis.
+
+The resulting topology is:
+
+```text
+Scheduler API instance:
+  WORKFLOW_WORKER_ENABLED=false
+  WORKFLOW_SCHEDULER_ENABLED=true
+  -> creates scheduled workflow rows
+
+Normal API instance(s):
+  WORKFLOW_WORKER_ENABLED=false
+  WORKFLOW_SCHEDULER_ENABLED=false
+  -> handles HTTP requests only
+
+Standalone worker process(es):
+  -> claims workflow rows
+  -> executes sync, processing, and scoring
+```
+
+The scheduler should remain false while initial sync, processing, migration,
+or backfill is in progress. If a scheduled stage is overdue, enabling the
+scheduler can enqueue it immediately after restart.
+
+### Workflow progress and runtime deadlines
+
+`GET /workflow-runs/{run_id}` now exposes:
+
+- `current_stage`
+- `processed_count`
+- `total_count`
+- `progress_percentage`
+- `progress_updated_at`
+- `deadline_at`
+
+Rule-scoring workflows update progress after each page. A runtime deadline
+is assigned when a workflow is claimed. The default is 3,600 seconds and is
+controlled by `WORKFLOW_MAX_RUNTIME_SECONDS`. A workflow that exceeds its
+deadline is marked permanently failed instead of being retried indefinitely.
+
+### Scoring performance progress
+
+> [!NOTE]
+> The timings below are from the same 143-candidate job `9068` on the same
+> application/database. The warm persistent-span rerun is the representative
+> repeated/rescore result.
+
+The measured 143-candidate job `9068` shows the effect of the completed
+optimizations:
+
+| Stage | Duration | Result |
+|---|---:|---|
+| Original baseline | 643 seconds | 100-candidate page: 469.5 seconds; 43-candidate page: 173.3 seconds |
+| Fuzzy-matching optimization | 159.8 seconds | Latest measured run; approximately 4.0× faster than baseline |
+| Persistent span embeddings, initial run | 199.7 seconds | Stored 9,917 span vectors for the 143 candidates |
+| Persistent span embeddings, warm rerun | 37.4 seconds | Reused stored vectors; approximately 17.2× faster than baseline |
+
+The persistent initial run was slower because it generated and stored vectors.
+The warm run is the representative repeated/rescore behavior. Keep
+`MAX_CONCURRENT_SCORING_JOBS=1` until load testing proves that higher
+concurrency improves throughput.
+
 ## Fresh database bootstrap (staging/production)
 
 After provisioning a fresh PostgreSQL database and starting the API plus at least one queue worker, an operator must initialize it in this order. This is a one-time bootstrap for a fresh database, not a step for every deployment or server restart:
@@ -215,7 +415,7 @@ After provisioning a fresh PostgreSQL database and starting the API plus at leas
 2. Queue the initial import of candidates and jobs with `POST /sync/initial/all`. Poll its returned `status_url` until it succeeds.
 3. Queue pending resume processing with `POST /process-resume/batch-parallel`. Poll it to completion.
 4. Queue pending job-description processing with `POST /process-job/batch`. Poll it to completion.
-5. Enable `WORKFLOW_SCHEDULER_ENABLED=true` on one designated instance and restart it to begin the regular schedule.
+5. Enable `WORKFLOW_SCHEDULER_ENABLED=true` on one designated instance and restart it to begin the regular schedule. Complete the prerequisites in "When to enable the scheduler" before this step.
 
 Example PowerShell commands (replace the base URL and key for the deployment):
 
@@ -314,6 +514,6 @@ Tests are grouped in `tests/` and cover API-key management, durable workflow que
 - For production, set `WORKFLOW_WORKER_ENABLED=false` on API instances and run `python -m app.workers.workflow_queue_worker` as a separate worker service. The default is `true` for local development. The standalone worker exposes Prometheus metrics at `WORKER_METRICS_HOST:WORKER_METRICS_PORT`; keep the default loopback binding unless the endpoint is secured for your deployment.
 - `MAX_CONCURRENT_SCORING_JOBS` bounds concurrent job-scoring pipelines per process. Keep the default `1` because the sentence-transformers model uses a process-wide encode lock; raising it adds lock contention and database transaction hold time without parallel embedding work. `RULE_SCORE_PAGE_SIZE` controls rule-score checkpointing; `100` is the default and keeps database writes bounded. `PROFILE_ROLE_CACHE_SIZE` bounds the in-process designation/overview classification cache.
 - Automatic sync/processing/scoring is opt-in with `WORKFLOW_SCHEDULER_ENABLED=true`; keep it enabled on one designated instance only.
-- Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `alembic upgrade head` before deploying this queue change.
+- Scheduler stage outcomes are persisted in `workflow_execution_logs`; queue state/results are persisted in `workflow_runs`. Apply `python -m alembic upgrade head` before deploying this queue change.
 - A manual `override_score` preserves calculated `overall_score` and becomes `effective_score` for ranking and minimum-score filtering once finalization has completed.
 - Review [auth.md](./auth.md) for current scope behavior: score overrides require `key_admin`; rescore requires `read_write`.

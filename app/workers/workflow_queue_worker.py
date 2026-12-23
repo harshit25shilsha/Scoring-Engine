@@ -31,6 +31,10 @@ from app.services.workflow_dispatcher import (
     WorkflowPermanentlyFailed,
     execute_workflow,
 )
+from app.services.workflow_run_service import (
+    WorkflowProgressLeaseLost,
+    update_workflow_progress,
+)
 
 
 
@@ -53,9 +57,14 @@ class ClaimedWorkflowRun:
     workflow_type: str
     payload: dict[str, Any]
     lease_token: UUID
+    deadline_at: datetime | None = None
 
 
 class WorkflowLeaseLost(Exception):
+    pass
+
+
+class WorkflowDeadlineExceeded(Exception):
     pass
 
 
@@ -140,6 +149,13 @@ async def _claim_next_run() -> ClaimedWorkflowRun | None:
         run.error = None
         run.lease_token = lease_token
         run.lease_expires_at = now + timedelta(seconds=_LEASE_SECONDS)
+        run.deadline_at = (
+            now + timedelta(seconds=settings.WORKFLOW_MAX_RUNTIME_SECONDS)
+        )
+        run.current_stage = run.workflow_type
+        run.processed_count = 0
+        run.total_count = None
+        run.progress_updated_at = now
         await db.commit()
         if first_claim:
             record_queue_wait(run.workflow_type, wait_seconds)
@@ -148,6 +164,7 @@ async def _claim_next_run() -> ClaimedWorkflowRun | None:
             workflow_type=run.workflow_type,
             payload=run.payload,
             lease_token=lease_token,
+            deadline_at=run.deadline_at,
         )
 
 
@@ -189,6 +206,25 @@ async def _renew_lease(run_id: UUID, lease_token: UUID) -> None:
             await db.commit()
 
 
+async def _update_run_progress(
+    run_id: UUID,
+    lease_token: UUID,
+    current_stage: str,
+    processed_count: int,
+    total_count: int | None,
+) -> None:
+    try:
+        await update_workflow_progress(
+            run_id,
+            lease_token,
+            current_stage=current_stage,
+            processed_count=processed_count,
+            total_count=total_count,
+        )
+    except WorkflowProgressLeaseLost as exc:
+        raise WorkflowLeaseLost(str(exc)) from exc
+
+
 async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
     async def execute() -> Any:
         await _mark_attempt_started(claim.run_id, claim.lease_token)
@@ -207,8 +243,25 @@ async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
                 return await execute_workflow(
                     claim.workflow_type,
                     claim.payload,
+                    progress_callback=lambda stage, processed, total: _update_run_progress(
+                        claim.run_id,
+                        claim.lease_token,
+                        stage,
+                        processed,
+                        total,
+                    ),
                 )
-        return await execute_workflow(claim.workflow_type, claim.payload)
+        return await execute_workflow(
+            claim.workflow_type,
+            claim.payload,
+            progress_callback=lambda stage, processed, total: _update_run_progress(
+                claim.run_id,
+                claim.lease_token,
+                stage,
+                processed,
+                total,
+            ),
+        )
 
     operation = (
         execute()
@@ -226,20 +279,44 @@ async def _run_with_lease(claim: ClaimedWorkflowRun) -> Any:
         _renew_lease(claim.run_id, claim.lease_token),
         name=f"workflow-lease-{claim.run_id}",
     )
+    deadline_task = None
+    if claim.deadline_at is not None:
+        deadline_seconds = max(
+            (claim.deadline_at - datetime.now(timezone.utc)).total_seconds(),
+            0.0,
+        )
+        deadline_task = asyncio.create_task(
+            asyncio.sleep(deadline_seconds),
+            name=f"workflow-deadline-{claim.run_id}",
+        )
     try:
+        tasks = (operation_task, heartbeat_task)
+        if deadline_task is not None:
+            tasks += (deadline_task,)
         done, _ = await asyncio.wait(
-            (operation_task, heartbeat_task),
+            tasks,
             return_when=asyncio.FIRST_COMPLETED,
         )
+        if deadline_task is not None and deadline_task in done:
+            raise WorkflowDeadlineExceeded(
+                f"Workflow run {claim.run_id} exceeded its runtime deadline."
+            )
         if heartbeat_task in done:
             await heartbeat_task
             raise WorkflowLeaseLost(f"Workflow run {claim.run_id} heartbeat stopped.")
         return await operation_task
     finally:
-        for task in (operation_task, heartbeat_task):
+        for task in (operation_task, heartbeat_task, deadline_task):
+            if task is None:
+                continue
             if not task.done():
                 task.cancel()
-        await asyncio.gather(operation_task, heartbeat_task, return_exceptions=True)
+        await asyncio.gather(
+            operation_task,
+            heartbeat_task,
+            *(task for task in (deadline_task,) if task is not None),
+            return_exceptions=True,
+        )
 
 
 async def _complete_run(
@@ -260,6 +337,8 @@ async def _complete_run(
                 result=jsonable_encoder(result),
                 error=None,
                 completed_at=datetime.now(timezone.utc),
+                current_stage="completed",
+                progress_updated_at=datetime.now(timezone.utc),
                 lease_token=None,
                 lease_expires_at=None,
             )
@@ -297,6 +376,8 @@ async def _requeue_run(
                 lease_token=None,
                 lease_expires_at=None,
                 error=error,
+                current_stage="queued",
+                progress_updated_at=datetime.now(timezone.utc),
             )
         )
         await db.commit()
@@ -329,10 +410,13 @@ async def _fail_or_retry(
         if permanent or row.attempt_count >= _MAX_ATTEMPTS:
             row.status = "failed"
             row.completed_at = now
+            row.current_stage = "failed"
         else:
             delay = min(60, 2 ** max(row.attempt_count, 1))
             row.status = "queued"
             row.available_at = now + timedelta(seconds=delay)
+            row.current_stage = "queued"
+        row.progress_updated_at = now
         await db.commit()
 
 
@@ -391,6 +475,17 @@ async def _process_run(claim: ClaimedWorkflowRun) -> None:
     except WorkflowLeaseLost:
         outcome = "lease_lost"
         logger.exception("[workflow-queue] lost lease for run={}", claim.run_id)
+    except WorkflowDeadlineExceeded as exc:
+        outcome = "failed"
+        await _fail_or_retry(
+            claim.run_id,
+            claim.lease_token,
+            exc,
+            permanent=True,
+        )
+        logger.error(
+            f"[workflow-queue] runtime deadline exceeded for run={claim.run_id}: {exc}"
+        )
     except asyncio.CancelledError:
         outcome = "cancelled"
         await _requeue_run(

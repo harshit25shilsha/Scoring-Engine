@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.core.token_budget import has_sufficient_budget, get_remaining_budget
@@ -16,6 +17,12 @@ class WorkflowPermanentlyFailed(Exception):
     pass
 
 
+WorkflowProgressCallback = Callable[
+    [str, int, int | None],
+    Awaitable[None],
+]
+
+
 def _sync_result(entity: str, mode: str, count: int) -> dict[str, Any]:
     return SyncResult(
         entity=entity,
@@ -24,7 +31,12 @@ def _sync_result(entity: str, mode: str, count: int) -> dict[str, Any]:
     ).model_dump()
 
 
-async def execute_workflow(workflow_type: str, payload: dict[str, Any]) -> Any:
+async def execute_workflow(
+    workflow_type: str,
+    payload: dict[str, Any],
+    *,
+    progress_callback: WorkflowProgressCallback | None = None,
+) -> Any:
     if workflow_type == "sync_initial_candidates":
         count = await CandidateSyncService().run_initial_migration()
         return _sync_result("candidate", "initial", count)
@@ -72,7 +84,8 @@ async def execute_workflow(workflow_type: str, payload: dict[str, Any]) -> Any:
     if workflow_type == "generate_rule_score":
         async with PostgresSessionLocal() as db:
             return await RuleScoringService(db).score_job_against_all_candidates(
-                payload["job_id"]
+                payload["job_id"],
+                progress_callback=progress_callback,
             )
     if workflow_type == "generate_semantic_score":
         async with PostgresSessionLocal() as db:
@@ -95,8 +108,17 @@ async def execute_workflow(workflow_type: str, payload: dict[str, Any]) -> Any:
             semantic_service = SemanticScoringService(db)
             final_service = FinalScoringService(db)
             job_id = payload["job_id"]
-            rule_result = await rule_service.score_job_against_all_candidates(job_id)
+            if progress_callback is not None:
+                await progress_callback("rule_scoring", 0, None)
+            rule_result = await rule_service.score_job_against_all_candidates(
+                job_id,
+                progress_callback=progress_callback,
+            )
+            if progress_callback is not None:
+                await progress_callback("semantic_scoring", 0, None)
             semantic_result = await semantic_service.generate_semantic_scores_for_job(job_id)
+            if progress_callback is not None:
+                await progress_callback("final_scoring", 0, None)
             final_result = await final_service.finalize_scores_for_job(job_id)
             return {
                 "job_id": job_id,

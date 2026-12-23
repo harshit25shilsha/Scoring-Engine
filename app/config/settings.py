@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     WORKFLOW_WORKER_ENABLED: bool = True
     WORKFLOW_SCHEDULER_ENABLED: bool = False
     WORKFLOW_WORKER_CONCURRENCY: int = Field(default=3, ge=1)
+    WORKFLOW_MAX_RUNTIME_SECONDS: int = Field(default=3600, ge=1)
     MAX_CONCURRENT_SCORING_JOBS: int = Field(default=1, ge=1)
     RULE_SCORE_PAGE_SIZE: int = Field(default=100, ge=1)
     PROFILE_ROLE_CACHE_SIZE: int = Field(default=4096, ge=1)
@@ -67,6 +68,7 @@ class Settings(BaseSettings):
     
     EMBEDDING_MODEL_NAME: str =""
     EMBEDDINGS_DIMENSIONS: int = 384
+    EMBEDDING_CACHE_MAX_ENTRIES: int = Field(default=8192, ge=1)
     
     GROQ_BATCH_DELAY_SECONDS: float
     

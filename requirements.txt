@@ -43,3 +43,6 @@ redis
 pytest
 pytest-asyncio
 prometheus-client>=0.21,<1.0
+
+# Python profiler for monitoring running applications and identifying CPU performance bottlenecks.
+py-spy

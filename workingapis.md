@@ -276,7 +276,7 @@ These routes share the `scoring` tag. Ranked-result and budget GET endpoints all
 
 **Precondition:** `jobs_posted_status` must equal `POSTED`.
 
-**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, then applies the role/profile mismatch cap to the calculated overall score. The cap uses the lower available relevance score from extracted work-history role evidence and designation/overview profile alignment. A relevance score of `0` is capped at the configured `ROLE_OVERALL_CAP_FLOOR` (55 by default). Low relevance also produces a role-fit recommendation through `ROLE_REVIEW_THRESHOLD`. It saves the capped `overall_score`, then invalidates cached rankings for the job. It refreshes posting status before commit and rolls back if the job is no longer posted.
+**What it does:** Applies `RULE_SCORE_WEIGHT` and `SEMANTIC_SCORE_WEIGHT`, then applies the role/profile mismatch cap to the calculated overall score. The cap uses the lower available relevance score from extracted work-history role evidence and designation/overview profile alignment. A relevance score of `0` is capped at the configured `ROLE_OVERALL_CAP_FLOOR` (35 by default). Low relevance also produces a role-fit recommendation through `ROLE_REVIEW_THRESHOLD`. It saves the capped `overall_score`, then invalidates cached rankings for the job. It refreshes posting status before commit and rolls back if the job is no longer posted.
 
 **Accepted response:** `202` with a workflow run ID. The completed run's `result` contains `job_id`, `status=completed`, and the `finalized` row count. Rows missing either input score are not finalized.
 
@@ -458,13 +458,15 @@ Both require **Backend** access and use chunks of 32 records.
 
 ## Scoring-admin APIs
 
-Both routes are mounted with the backend-wide `read_write` requirement. The manual override additionally has a route-level `key_admin` requirement, which currently creates an unsatisfiable scope combination for any single key.
+Both routes are mounted with the backend-wide `read_write` or `key_admin` requirement. The rescore route additionally requires `read_write`; the manual override route additionally requires `key_admin`. A key with either scope can therefore reach the appropriate route.
 
 ### `POST /jobs/{job_id}/rescore` — Rescore Job Now
 
 **Effective access:** Backend (`read_write`).
 
 **Purpose:** Run the full scoring cycle for one job with one API call.
+
+Each stage fills only missing values. Existing rule, semantic, and overall scores remain unchanged. To apply changed scoring logic to prior pairs, back up the score tables, reset the relevant fields with a reviewed database operation/script, and rescore once per affected job. The current cap/profile changes do not require resume/JD reprocessing.
 
 **Inputs:** `job_id` path parameter; no request body.
 

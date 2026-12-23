@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class JobResponse(BaseModel):
@@ -12,6 +12,5 @@ class JobResponse(BaseModel):
     maximum_experience: str | None
     job_status: bool
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 

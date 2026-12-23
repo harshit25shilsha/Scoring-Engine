@@ -11,7 +11,6 @@ from app.scoring.role_relevance import (
     assess_role,
     assess_projects,
     assess_profile,
-    role_gate_factor,
     role_overall_cap,
     role_recommendation,
     skill_usage_factor,
@@ -37,8 +36,7 @@ def test_talent_acquisition_does_not_match_a_software_job():
 
     assert role["score"] == 0.0
     evidence = json.dumps({"role": role})
-    assert role_gate_factor(evidence) == pytest.approx(settings.ROLE_GATE_FLOOR)
-    assert role_overall_cap(evidence) == 55.0
+    assert role_overall_cap(evidence) == 35.0
     assert "Weak fit" in role_recommendation(evidence, overall=10)
 
 
@@ -46,7 +44,6 @@ def test_qa_tester_scores_low_for_a_frontend_job():
     role = assess_role(_candidate("qa_testing"), FRONTEND_JOB)
 
     assert role["score"] == 25.0
-    assert role_gate_factor(json.dumps({"role": role})) < 0.4
     assert role_overall_cap(json.dumps({"role": role})) == 55.0
 
 
@@ -55,7 +52,6 @@ def test_frontend_developer_is_not_penalized():
 
     assert role["score"] == 100.0
     evidence = json.dumps({"role": role})
-    assert role_gate_factor(evidence) == pytest.approx(1.0)
     assert role_overall_cap(evidence) == 100.0
     assert role_recommendation(evidence, overall=90) is None
 
@@ -136,9 +132,8 @@ def test_profile_alignment_handles_exact_and_mismatch():
 def test_profile_mismatch_caps_score_when_role_evidence_is_missing():
     evidence = json.dumps({"profile_alignment": {"score": 0.0}})
 
-    assert role_gate_factor(evidence) == pytest.approx(settings.ROLE_GATE_FLOOR)
-    assert role_overall_cap(evidence) == 55.0
-    assert "Moderate fit" in role_recommendation(evidence, overall=94)
+    assert role_overall_cap(evidence) == 35.0
+    assert "Weak fit" in role_recommendation(evidence, overall=35)
 
 
 def test_profile_mismatch_caps_score_even_when_work_role_is_relevant():
@@ -147,7 +142,7 @@ def test_profile_mismatch_caps_score_even_when_work_role_is_relevant():
         "profile_alignment": {"score": 0.0},
     })
 
-    assert role_overall_cap(evidence) == 55.0
+    assert role_overall_cap(evidence) == 35.0
 
 
 def test_skills_used_in_work_and_projects_receive_full_credit():
@@ -324,3 +319,43 @@ async def test_profile_role_classification_is_cached(monkeypatch):
     assert first == second
     assert first["family"] == "software_frontend"
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_role_prefers_designation_and_falls_back_to_overview(monkeypatch):
+    input_vectors = {
+        "QA Tester": [0.0, 0.6],
+        "Frontend Developer": [1.0, 0.0],
+        "Unknown": [0.4, 0.0],
+    }
+
+    def generate_batch(_self, texts):
+        family_vectors = [
+            [1.0, 0.0] if name == "software_frontend"
+            else [0.0, 1.0] if name == "qa_testing"
+            else [0.0, 0.0]
+            for name in profile_role.FAMILY_DESCRIPTIONS
+        ]
+        return [input_vectors[text] for text in texts[:2]] + family_vectors
+
+    monkeypatch.setattr(profile_role.EmbeddingService, "__init__", lambda _self: None)
+    monkeypatch.setattr(
+        profile_role.EmbeddingService,
+        "generate_batch",
+        generate_batch,
+    )
+    profile_role._classify_profile_family.cache_clear()
+
+    designation_match = await profile_role.classify_profile_family(
+        "QA Tester",
+        "Frontend Developer",
+    )
+    overview_fallback = await profile_role.classify_profile_family(
+        "Unknown",
+        "Frontend Developer",
+    )
+
+    assert designation_match["family"] == "qa_testing"
+    assert designation_match["source"] == "designation"
+    assert overview_fallback["family"] == "software_frontend"
+    assert overview_fallback["source"] == "overview"

@@ -337,15 +337,6 @@ def role_recommendation(evidence_json: str | None, overall: float) -> str | None
     )
 
 
-def role_gate_factor(evidence_json: str | None) -> float:
-    """Multiplier for the overall score; 1.0 when there is no role data."""
-    score = _relevance_score(evidence_json)
-    if score is None:
-        return 1.0
-    floor = settings.ROLE_GATE_FLOOR
-    return floor + (1 - floor) * score / 100
-
-
 def role_overall_cap(evidence_json: str | None) -> float:
     """Cap overall score for role mismatch without multiplying the rule score twice."""
     score = _relevance_score(evidence_json)

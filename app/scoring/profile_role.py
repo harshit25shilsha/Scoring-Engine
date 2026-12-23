@@ -56,18 +56,20 @@ def _classify_profile_family(
             (math.fsum(a * b for a, b in zip(vector, family_vector)), name)
             for name, family_vector in zip(families, family_vectors)
         )
-        if (
-            similarity >= settings.PROFILE_FAMILY_MIN_SIMILARITY
-            and (
-                best_match is None
-                or similarity > best_match["similarity"]
-            )
-        ):
-            best_match = {
+        if similarity >= settings.PROFILE_FAMILY_MIN_SIMILARITY:
+            match = {
                 "family": family,
                 "similarity": similarity,
                 "source": source,
             }
+            if source == "designation":
+                return {
+                    "family": match["family"],
+                    "similarity": round(match["similarity"], 4),
+                    "source": match["source"],
+                }
+            if best_match is None:
+                best_match = match
     if best_match is not None:
         return {
             "family": best_match["family"],

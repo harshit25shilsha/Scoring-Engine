@@ -406,7 +406,7 @@ $finalizeScoreResult
 
 The rule stage computes skills, experience, education, location, role relevance, project relevance, profile alignment, stability, and progression. It combines only applicable dimensions using the job-category weights (renormalized when the JD omits a section). Skill matching checks normalized names and thresholded embedding similarity against the full resume text; evidence spans and presence facts are saved with the score. Date intervals are merged when deriving experience so overlapping roles are not double-counted, and a stated `N+` is treated as a lower bound.
 
-Role relevance is based on extracted work-history role families, the resume headline, and responsibilities. Project relevance is assessed independently. Candidate profile alignment separately compares the current designation/overview with the job's role family using the local embedding model. A candidate with matching skills but a different professional profile therefore receives a separate, lower profile-relevance signal. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal. The tunable controls are listed in `.env.example`.
+Role relevance is based on extracted work-history role families, the resume headline, and responsibilities. Project relevance is assessed independently. Candidate profile alignment separately compares the current designation/overview with the job's role family using the local embedding model. A designation that meets `PROFILE_FAMILY_MIN_SIMILARITY` is authoritative; the overview is considered only when the designation does not match a family strongly enough. A candidate with matching skills but a different professional profile therefore receives a separate, lower profile-relevance signal. PostgreSQL pgvector cosine similarity is also calculated and saved as a separate signal. The tunable controls are listed in `.env.example`.
 
 The semantic stage ranks active-candidate pairs using their rule score and embedding similarity. Up to `SEMANTIC_REVIEW_TOP_N_PER_JOB` candidates meeting `SEMANTIC_REVIEW_MIN_RULE_SCORE` receive a Groq semantic review. The remaining candidates get a deterministic blend of rule score and embedding similarity instead of an LLM call. Candidate activity is rechecked around scoring so candidates deactivated during an in-flight call are not given new scores. LLM failures can leave a semantic score empty, so that row will not be finalized until semantic scoring succeeds later.
 
@@ -426,7 +426,7 @@ Finalization then applies the role/profile mismatch cap. The lower available rel
 max(ROLE_OVERALL_CAP_FLOOR, relevance_score + ROLE_OVERALL_CAP_BONUS)
 ```
 
-For example, a profile alignment score of `0` is capped at `55` by the default `ROLE_OVERALL_CAP_FLOOR=55` and `ROLE_OVERALL_CAP_BONUS=30`. This cap is applied after the rule/semantic blend. A low relevance score also replaces the recommendation with a role-fit warning through `ROLE_REVIEW_THRESHOLD`; the capped result is stored in `overall_score`.
+For example, a profile alignment score of `0` is capped at `35` by the default `ROLE_OVERALL_CAP_FLOOR=35` and `ROLE_OVERALL_CAP_BONUS=30`. This cap is applied after the rule/semantic blend. A low relevance score also replaces the recommendation with a role-fit warning through `ROLE_REVIEW_THRESHOLD`; the capped result is stored in `overall_score`.
 
 The semantic review receives the resume text and verified skill-presence facts. The review guard checks skill claims against those facts rather than English-only negation patterns.
 
@@ -442,6 +442,8 @@ $rescoreAccepted = Invoke-RestMethod `
 $rescoreResult = Wait-WorkflowRun $rescoreAccepted
 $rescoreResult
 ```
+
+The rescore endpoint only fills missing rule, semantic, and final scores. It does not overwrite existing scores. If a deployment changes scoring logic and existing pairs must use the new logic, back up the score tables, reset the relevant score fields with a reviewed database operation/script, and run the rescore endpoint once per affected job. The current cap/profile changes do not alter resume or JD extraction, so reprocessing those files is not required.
 
 This endpoint queues the rule → semantic → final sequence and requires enough remaining Groq budget. Insufficient budget returns HTTP 429. Use the returned run status to retrieve the nested `rule`, `semantic`, and `final` results. A conflicting reuse of an `Idempotency-Key` returns HTTP 409; ordinary workflow contention stays queued.
 

@@ -8,6 +8,7 @@ __pycache__/
 .vscode/
 .pytest_cache/
 logs/
+backups/
 document.md
 PROJECT_FLOW_AND_CURRENT_BOTTLENECKS.txt
 tests/*

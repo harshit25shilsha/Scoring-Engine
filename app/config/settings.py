@@ -166,9 +166,11 @@ class Settings(BaseSettings):
 
     @property
     def postgres_url(self) -> str:
+        password = quote_plus(self.POSTGRES_PASSWORD)
+
         return (
             f"postgresql+asyncpg://"
-            f"{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"{self.POSTGRES_USER}:{password}"
             f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}"
             f"/{self.POSTGRES_DB}"
         )

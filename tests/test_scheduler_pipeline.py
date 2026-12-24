@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.config.settings import Settings
 from app.services import workflow_dispatcher
 from app.workers import scheduler, workflow_queue_worker
 
@@ -30,6 +31,21 @@ def _mock_scheduler_logs(monkeypatch):
         scheduler,
         "record_pipeline_stage",
         lambda *args: None,
+    )
+
+
+def test_postgres_url_encodes_password():
+    settings = Settings.model_construct(
+        POSTGRES_USER="scoring",
+        POSTGRES_PASSWORD="p@ss#word",
+        POSTGRES_HOST="localhost",
+        POSTGRES_PORT=5432,
+        POSTGRES_DB="scoring_engine",
+    )
+
+    assert settings.postgres_url == (
+        "postgresql+asyncpg://scoring:p%40ss%23word"
+        "@localhost:5432/scoring_engine"
     )
 
 
@@ -306,6 +322,90 @@ async def test_scheduled_workflow_dispatches_its_stage(
 
     assert result == {"status": "completed"}
     execute_stage.assert_awaited_once_with(stage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rule_skipped", "semantic_status", "final_status", "expected"),
+    [
+        (0, "completed", "completed", "completed"),
+        (1, "completed", "completed", "partial"),
+        (0, "job_not_ready", "completed", "partial"),
+        (0, "completed", "job_not_eligible", "partial"),
+    ],
+)
+async def test_rescore_job_reports_partial_when_stages_are_not_completed(
+    monkeypatch,
+    rule_skipped,
+    semantic_status,
+    final_status,
+    expected,
+):
+    class FakeSessionContext:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            pass
+
+    class FakeRuleService:
+        def __init__(self, _db):
+            pass
+
+        async def score_job_against_all_candidates(
+            self, _job_id, progress_callback=None
+        ):
+            return {
+                "status": "completed",
+                "skipped": rule_skipped,
+            }
+
+    class FakeSemanticService:
+        def __init__(self, _db):
+            pass
+
+        async def generate_semantic_scores_for_job(self, _job_id):
+            return {"status": semantic_status}
+
+    class FakeFinalService:
+        def __init__(self, _db):
+            pass
+
+        async def finalize_scores_for_job(self, _job_id):
+            return {"status": final_status}
+
+    monkeypatch.setattr(
+        workflow_dispatcher,
+        "PostgresSessionLocal",
+        lambda: FakeSessionContext(),
+    )
+    monkeypatch.setattr(
+        workflow_dispatcher,
+        "RuleScoringService",
+        FakeRuleService,
+    )
+    monkeypatch.setattr(
+        workflow_dispatcher,
+        "SemanticScoringService",
+        FakeSemanticService,
+    )
+    monkeypatch.setattr(
+        workflow_dispatcher,
+        "FinalScoringService",
+        FakeFinalService,
+    )
+    monkeypatch.setattr(
+        workflow_dispatcher,
+        "has_sufficient_budget",
+        lambda: True,
+    )
+
+    result = await workflow_dispatcher.execute_workflow(
+        "rescore_job",
+        {"job_id": 101},
+    )
+
+    assert result["status"] == expected
 
 
 @pytest.mark.asyncio

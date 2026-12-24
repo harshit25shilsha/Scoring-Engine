@@ -8,6 +8,11 @@
 >
 > Required changes:
 >
+> - For an existing database, back up `candidate_job_scores` before
+>   `python -m alembic upgrade head`; migration `c5d7e1a2b934` deletes
+>   duplicate rows and its downgrade does not restore them.
+> - The rescore workflow reports `"partial"` when a stage is not completed or
+>   rule scoring skips candidates.
 > - Run `python -m alembic upgrade head`.
 > - Run `python -m app.services.resume_span_embedding_backfill_service`
 >   once for an existing database.
@@ -183,6 +188,10 @@ X-API-Key: <raw-read-write-key>
 
 The rescore endpoint fills only missing rule, semantic, and final scores. Existing scores remain unchanged. For a scoring-code change that must update prior pairs, back up the score tables, reset the relevant fields with a reviewed database operation/script, and rescore once per affected job.
 
+The rescore workflow reports `"completed"` only when rule, semantic, and final
+scoring all return `"completed"` and rule scoring does not skip candidates.
+Otherwise, it reports `"partial"` while preserving the nested stage results.
+
 Poll the returned `status_url` with the same `read_write` key, then read the
 ranking with the `read` key:
 
@@ -209,30 +218,45 @@ Use separate API and worker services for staging/production:
 3. Set `WORKFLOW_SCHEDULER_ENABLED=false` on all API instances during initial deployment/bootstrap.
 4. Set `WORKFLOW_SCHEDULER_ENABLED=true` on exactly one designated API instance after bootstrap.
 5. Set `MAX_CONCURRENT_SCORING_JOBS=1`, `RULE_SCORE_PAGE_SIZE=100`, `PROFILE_ROLE_CACHE_SIZE=4096`, `EMBEDDING_CACHE_MAX_ENTRIES=8192`, and `WORKFLOW_MAX_RUNTIME_SECONDS=3600` initially.
-6. Run migrations before starting the new application:
+6. If this is an existing database, back up `candidate_job_scores` before
+   running the migration:
+
+   ```powershell
+   python -m scripts.backup_candidate_job_scores `
+     --output ".\backups\candidate_job_scores_before_migration.csv"
+   ```
+
+   The command uses the active `.env` and writes a CSV containing the table
+   columns and rows. Keep the file outside the repository or in the ignored
+   `backups/` directory. Verify that the printed row count is expected and
+   retain the file until the migration and post-deploy checks are complete.
+   Migration `c5d7e1a2b934` deletes duplicate rows; its downgrade does not
+   restore them.
+
+7. Run migrations before starting the new application:
 
    ```powershell
    python -m alembic upgrade head
    ```
 
-7. If this is an existing database, back up the score and processed tables, then populate persistent resume-span embeddings:
+8. If this is an existing database, populate persistent resume-span embeddings:
 
    ```powershell
    python -m app.services.resume_span_embedding_backfill_service
    ```
 
    The backfill is required once for existing processed resumes. Newly processed resumes store span embeddings automatically. Resume/JD reprocessing is not required for this change.
-8. Start the API service without `--reload`.
-9. Start one or more standalone worker services with the same database and Redis configuration:
+9. Start the API service without `--reload`.
+10. Start one or more standalone worker services with the same database and Redis configuration:
 
    ```powershell
    python -m app.workers.workflow_queue_worker
    ```
 
-10. Verify `GET /ready`, the worker metrics endpoint, and the queue health before enabling the scheduler.
-11. For a fresh database only, complete the bootstrap sequence below. Do not rerun initial sync on ordinary deploys.
-12. After bootstrap, enable the scheduler on the designated instance and restart only that instance.
-13. Monitor `workflow_runs`, `workflow_execution_logs`, rule-score page logs, worker lease renewals, and failed/partial stages.
+11. Verify `GET /ready`, the worker metrics endpoint, and the queue health before enabling the scheduler.
+12. For a fresh database only, complete the bootstrap sequence below. Do not rerun initial sync on ordinary deploys.
+13. After bootstrap, enable the scheduler on the designated instance and restart only that instance.
+14. Monitor `workflow_runs`, `workflow_execution_logs`, rule-score page logs, worker lease renewals, and failed/partial stages.
 
 The worker process is the durable execution service. API restarts should not cancel queued or running worker work. If the API and worker are on separate hosts, both must use the same PostgreSQL database, Redis database, and `.env` values.
 
@@ -251,6 +275,10 @@ with the staging `.env` active:
 # Install the exact deployed dependencies.
 python -m pip install -r requirements.txt
 
+# Back up candidate_job_scores before the destructive duplicate cleanup.
+python -m scripts.backup_candidate_job_scores `
+  --output ".\backups\candidate_job_scores_before_migration.csv"
+
 # Apply the resume-span embedding table migration.
 python -m alembic upgrade head
 python -m alembic current
@@ -262,6 +290,11 @@ python -m app.services.resume_span_embedding_backfill_service
 `alembic current` must report revision `4f8a2c7d1e50` as the current head.
 The backfill is safe to rerun because the database write uses
 `ON CONFLICT DO NOTHING`.
+
+The backup command uses the staging `.env` and writes all
+`candidate_job_scores` columns and rows to CSV. Confirm the printed row count
+before continuing. Do not delete the backup until the staging migration,
+application checks, and rescore checks are complete.
 
 For the staging API service, set:
 

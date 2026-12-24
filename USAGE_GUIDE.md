@@ -96,6 +96,8 @@ starting the new API and worker services:
 
 ```powershell
 python -m pip install -r requirements.txt
+python -m scripts.backup_candidate_job_scores `
+  --output ".\backups\candidate_job_scores_before_migration.csv"
 python -m alembic upgrade head
 python -m alembic current
 python -m app.services.resume_span_embedding_backfill_service
@@ -105,6 +107,11 @@ Use the staging `.env` for every command. The API service must have
 `WORKFLOW_WORKER_ENABLED=false`; the worker service runs the standalone
 command above. Keep `WORKFLOW_SCHEDULER_ENABLED=false` until the migration,
 backfill, API, and worker are verified.
+
+The backup command is required before migration `c5d7e1a2b934` because that
+migration deletes duplicate `candidate_job_scores` rows and its downgrade
+does not restore them. Confirm the printed row count and retain the CSV until
+the staging migration and post-deploy checks are complete.
 
 The workflow status endpoint reports live rule-scoring progress:
 
@@ -551,6 +558,11 @@ $rescoreResult
 ```
 
 The rescore endpoint only fills missing rule, semantic, and final scores. It does not overwrite existing scores. If a deployment changes scoring logic and existing pairs must use the new logic, back up the score tables, reset the relevant score fields with a reviewed database operation/script, and run the rescore endpoint once per affected job. The current cap/profile changes do not alter resume or JD extraction, so reprocessing those files is not required.
+
+The workflow status is `"completed"` only when rule, semantic, and final
+scoring all return `"completed"` and rule scoring does not skip candidates.
+Otherwise, the status is `"partial"` and the nested stage results show which
+stage was incomplete.
 
 This endpoint queues the rule → semantic → final sequence and requires enough remaining Groq budget. Insufficient budget returns HTTP 429. Use the returned run status to retrieve the nested `rule`, `semantic`, and `final` results. A conflicting reuse of an `Idempotency-Key` returns HTTP 409; ordinary workflow contention stays queued.
 

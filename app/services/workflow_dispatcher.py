@@ -120,9 +120,18 @@ async def execute_workflow(
             if progress_callback is not None:
                 await progress_callback("final_scoring", 0, None)
             final_result = await final_service.finalize_scores_for_job(job_id)
+            stages = (rule_result, semantic_result, final_result)
+            completed = all(
+                result.get("status") == "completed" for result in stages
+            )
+            status = (
+                "completed"
+                if completed and not rule_result.get("skipped")
+                else "partial"
+            )
             return {
                 "job_id": job_id,
-                "status": "completed",
+                "status": status,
                 "rule": rule_result,
                 "semantic": semantic_result,
                 "final": final_result,

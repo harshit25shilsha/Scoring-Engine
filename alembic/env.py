@@ -11,7 +11,7 @@ config = context.config
 
 config.set_main_option(
     "sqlalchemy.url",
-    settings.postgres_url,
+    settings.postgres_url.replace("%", "%%"),
 )
 
 if config.config_file_name is not None:

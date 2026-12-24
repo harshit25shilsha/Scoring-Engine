@@ -338,7 +338,7 @@ Structured extraction JSON and several list/evidence values are stored as text c
 
 ## Migrations and tests
 
-`alembic/env.py` loads the PostgreSQL URL from application settings and uses model metadata for migration context. Apply schema revisions with `python -m alembic upgrade head`. The current staging/production migration head is `4f8a2c7d1e50`. Existing databases must also run `python -m app.services.resume_span_embedding_backfill_service` once after applying the migration. Migration files under `alembic/versions/` capture the evolving raw/processed, vector, score, API-key, workflow, and span-embedding schema.
+`alembic/env.py` loads the PostgreSQL URL from application settings and uses model metadata for migration context. The application URL-encodes `POSTGRES_PASSWORD`, so characters such as `@` and `#` become `%40` and `%23`. Alembic's `ConfigParser` treats `%` as interpolation syntax; `alembic/env.py` therefore doubles each `%` before calling `set_main_option`, preventing `ValueError` for encoded passwords. Apply schema revisions with `python -m alembic upgrade head`. The current staging/production migration head is `4f8a2c7d1e50`. Existing databases must also run `python -m app.services.resume_span_embedding_backfill_service` once after applying the migration. Migration files under `alembic/versions/` capture the evolving raw/processed, vector, score, API-key, workflow, and span-embedding schema.
 
 ### Measured rule-scoring performance
 

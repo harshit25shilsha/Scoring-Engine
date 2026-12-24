@@ -113,6 +113,13 @@ migration deletes duplicate `candidate_job_scores` rows and its downgrade
 does not restore them. Confirm the printed row count and retain the CSV until
 the staging migration and post-deploy checks are complete.
 
+The application URL-encodes `POSTGRES_PASSWORD`, so a password containing
+characters such as `@` or `#` produces `%40` or `%23`. Alembic's
+`ConfigParser` interprets `%` as interpolation syntax. `alembic/env.py`
+doubles each `%` before passing the URL to `set_main_option`, preventing a
+`ValueError`. Keep this escaping in place when changing migration
+configuration.
+
 The workflow status endpoint reports live rule-scoring progress:
 
 ```text

@@ -13,6 +13,8 @@
 >   duplicate rows and its downgrade does not restore them.
 > - The rescore workflow reports `"partial"` when a stage is not completed or
 >   rule scoring skips candidates.
+> - `alembic/env.py` escapes `%` in the URL-encoded Postgres password before
+>   Alembic's `set_main_option` processes it.
 > - Run `python -m alembic upgrade head`.
 > - Run `python -m app.services.resume_span_embedding_backfill_service`
 >   once for an existing database.
@@ -239,6 +241,13 @@ Use separate API and worker services for staging/production:
    python -m alembic upgrade head
    ```
 
+   The application URL-encodes `POSTGRES_PASSWORD` so characters such as
+   `@` and `#` are safe. Alembic's configuration parser treats `%` as
+   interpolation syntax, so `alembic/env.py` doubles each `%` before
+   `set_main_option`. Do not remove that escaping; passwords containing
+   URL-encoded characters would otherwise cause `ValueError` during migration
+   startup.
+
 8. If this is an existing database, populate persistent resume-span embeddings:
 
    ```powershell
@@ -295,6 +304,11 @@ The backup command uses the staging `.env` and writes all
 `candidate_job_scores` columns and rows to CSV. Confirm the printed row count
 before continuing. Do not delete the backup until the staging migration,
 application checks, and rescore checks are complete.
+
+Before applying the migration, verify that the staging `.env` contains the
+same URL-encoded-password-safe Alembic environment. The migration command
+must complete without a `ValueError` from `ConfigParser`; a password such as
+`p@ss#word` is encoded by the application and escaped by `alembic/env.py`.
 
 For the staging API service, set:
 

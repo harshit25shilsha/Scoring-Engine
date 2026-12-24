@@ -1,10 +1,13 @@
 import asyncio
+import runpy
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+import alembic
 
 from app.config.settings import Settings
 from app.services import workflow_dispatcher
@@ -47,6 +50,46 @@ def test_postgres_url_encodes_password():
         "postgresql+asyncpg://scoring:p%40ss%23word"
         "@localhost:5432/scoring_engine"
     )
+
+
+def test_alembic_env_escapes_encoded_password(monkeypatch):
+    encoded_url = (
+        "postgresql+asyncpg://scoring:p%40ss%23word"
+        "@localhost:5432/scoring_engine"
+    )
+    set_main_options = {}
+
+    class FakeConfig:
+        config_file_name = None
+
+        def set_main_option(self, key, value):
+            set_main_options[key] = value
+
+    class FakeContext:
+        config = FakeConfig()
+
+        def is_offline_mode(self):
+            return True
+
+        def configure(self, **_kwargs):
+            pass
+
+        def begin_transaction(self):
+            return nullcontext()
+
+        def run_migrations(self):
+            pass
+
+    monkeypatch.setattr(alembic, "context", FakeContext())
+    monkeypatch.setattr(
+        Settings,
+        "postgres_url",
+        property(lambda _self: encoded_url),
+    )
+
+    runpy.run_path("alembic/env.py")
+
+    assert set_main_options["sqlalchemy.url"] == encoded_url.replace("%", "%%")
 
 
 class FakeStageRedis:
